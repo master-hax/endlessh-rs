@@ -12,7 +12,7 @@ use mio::{
 
 use httparse::Status;
 
-use crate::listener::{MioListener, MioStream};
+use crate::listener::{is_retryable_accept_error, MioListener, MioStream};
 use crate::EndlesshStats;
 
 const METRIC_HTTP_REQUEST_MAX_SIZE: usize = 8192;
@@ -247,6 +247,7 @@ impl<Listener: MioListener> MetricServer<Listener> {
                 Err(e) if e.kind() == ErrorKind::WouldBlock => {
                     self.listener_accept_available = false;
                 }
+                Err(e) if is_retryable_accept_error(&e) => {}
                 Err(e) => {
                     // don't crash on a transient accept() failure - break instead of
                     // clearing listener_accept_available in case readiness is edge-triggered
@@ -489,6 +490,7 @@ mod tests {
         let mut poll = Poll::new().unwrap();
         let listener = OneShotListener {
             stream: RefCell::new(Some(TestStream::Blocked)),
+            ..Default::default()
         };
         let mut server = MetricServer::new(&poll, listener, Token(0), 1..2).unwrap();
         let start = Instant::now();
@@ -523,6 +525,7 @@ mod tests {
         let mut poll = Poll::new().unwrap();
         let listener = OneShotListener {
             stream: RefCell::new(None),
+            ..Default::default()
         };
         let mut server = MetricServer::new(&poll, listener, Token(0), 1..5).unwrap();
         let start = Instant::now();
@@ -545,6 +548,25 @@ mod tests {
             .collect();
         remaining.sort();
         assert_eq!(remaining, [4, 7]);
+    }
+
+    #[test]
+    fn failed_accept_does_not_strand_waiting_clients() {
+        for error in [
+            ErrorKind::ConnectionAborted,
+            ErrorKind::ConnectionReset,
+            ErrorKind::Interrupted,
+        ] {
+            let mut poll = Poll::new().unwrap();
+            let listener = OneShotListener {
+                error: Some(error).into(),
+                stream: Some(TestStream::Blocked).into(),
+            };
+            let mut server = MetricServer::new(&poll, listener, Token(0), 1..2).unwrap();
+            server.listener_accept_available = true;
+            server.try_accept_new_connections(&mut poll, &Instant::now());
+            assert_eq!(server.stats.connections_opened, 1, "after {error:?}");
+        }
     }
 
     #[test]

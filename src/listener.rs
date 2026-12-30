@@ -50,6 +50,15 @@ impl std::fmt::Display for HostDescription {
     }
 }
 
+/// Whether it is okay to keep accepting new connections after this error.
+pub(crate) fn is_retryable_accept_error(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    matches!(
+        e.kind(),
+        ErrorKind::ConnectionAborted | ErrorKind::ConnectionReset | ErrorKind::Interrupted
+    )
+}
+
 pub trait MioStream: Read + Write + event::Source {
     fn shrink_receive_buffer(&self) {}
     fn host_description(&self) -> HostDescription;

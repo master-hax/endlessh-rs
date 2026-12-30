@@ -9,6 +9,7 @@ use std::fmt::Formatter;
 use std::io::{ErrorKind, Write};
 
 mod listener;
+use listener::is_retryable_accept_error;
 pub use listener::{AnyListener, HostDescription, MioListener, MioStream};
 
 #[cfg(feature = "metrics")]
@@ -339,6 +340,7 @@ impl<Listener: MioListener> EndlesshServer<Listener> {
                 Err(e) if e.kind() == ErrorKind::WouldBlock => {
                     self.listener_accept_available = false;
                 }
+                Err(e) if is_retryable_accept_error(&e) => {}
                 Err(e) => {
                     eprintln!("failed to accept ssh connection: {}", e);
                     break;
@@ -672,7 +674,10 @@ mod tests {
     }
 
     // a listener that hands out exactly one fresh connection, then blocks
+    // if `error` is set, the first accept fails with it instead
+    #[derive(Default)]
     pub(crate) struct OneShotListener {
+        pub(crate) error: std::cell::Cell<Option<ErrorKind>>,
         pub(crate) stream: std::cell::RefCell<Option<TestStream>>,
     }
 
@@ -691,6 +696,9 @@ mod tests {
     impl MioListener for OneShotListener {
         type Stream = TestStream;
         fn accept_stream(&self) -> std::io::Result<TestStream> {
+            if let Some(error) = self.error.take() {
+                return Err(std::io::Error::from(error));
+            }
             self.stream
                 .borrow_mut()
                 .take()
@@ -709,6 +717,7 @@ mod tests {
         let write_count = std::rc::Rc::new(std::cell::Cell::new(0));
         let listener = OneShotListener {
             stream: std::cell::RefCell::new(Some(TestStream::Recording(write_count.clone()))),
+            ..Default::default()
         };
         let mut server = EndlesshServer::new(
             EndlesshOptions {
@@ -749,10 +758,37 @@ mod tests {
     }
 
     #[test]
+    fn failed_accept_does_not_strand_waiting_clients() {
+        for error in [
+            ErrorKind::ConnectionAborted,
+            ErrorKind::ConnectionReset,
+            ErrorKind::Interrupted,
+        ] {
+            let poll = Poll::new().unwrap();
+            let listener = OneShotListener {
+                error: Some(error).into(),
+                stream: Some(TestStream::Blocked).into(),
+            };
+            let mut server = EndlesshServer::new(
+                EndlesshOptions::default(),
+                listener,
+                Token(0),
+                &poll,
+                Verbosity::Quiet,
+            )
+            .unwrap();
+            server.listener_accept_available = true;
+            server.accept_new_connections(&Instant::now());
+            assert_eq!(server.stats.connections_opened, 1, "after {error:?}");
+        }
+    }
+
+    #[test]
     fn trapped_time_matches_connected_time() {
         let poll = Poll::new().unwrap();
         let listener = OneShotListener {
             stream: std::cell::RefCell::new(None),
+            ..Default::default()
         };
         let mut server = EndlesshServer::new(
             EndlesshOptions::default(),
