@@ -156,6 +156,13 @@ struct Args {
     verbose: u8,
 }
 
+#[cfg(unix)]
+fn raise_file_descriptor_limit() {
+    if let Err(e) = rlimit::increase_nofile_limit(u64::MAX) {
+        eprintln!("failed to raise file descriptor limit: {}", e);
+    }
+}
+
 fn next_token(counter: &mut usize) -> Token {
     let token = Token(*counter);
     *counter += 1;
@@ -235,6 +242,8 @@ fn event_loop(
 fn run(args: &Args) -> Result<(), EndlesshFatalError> {
     #[cfg(any(feature = "metrics", unix))]
     let start_time = Instant::now();
+    #[cfg(unix)]
+    raise_file_descriptor_limit();
     let poll = Poll::new()?;
     let events = Events::with_capacity(128);
 
