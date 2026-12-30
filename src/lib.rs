@@ -58,15 +58,13 @@ impl NewLine {
 pub enum Verbosity {
     Quiet,
     Info,
-    Debug,
 }
 
 impl From<u8> for Verbosity {
     fn from(count: u8) -> Self {
         match count {
             0 => Verbosity::Quiet,
-            1 => Verbosity::Info,
-            _ => Verbosity::Debug,
+            _ => Verbosity::Info,
         }
     }
 }

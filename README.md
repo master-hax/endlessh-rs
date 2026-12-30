@@ -30,7 +30,7 @@ Options:
       --metrics-max-clients <METRICS_MAX_CLIENTS>
           maximum number of concurrent metrics http clients to serve at once [default: 3]
   -v, --verbose...
-          increase logging verbosity (-v logs each connection, -vv for debug)
+          log each connection
   -h, --help
           Print help
   -V, --version

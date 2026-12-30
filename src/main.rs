@@ -157,7 +157,7 @@ struct Args {
         short,
         long,
         action = clap::ArgAction::Count,
-        help = "increase logging verbosity (-v logs each connection, -vv for debug)"
+        help = "log each connection"
     )]
     verbose: u8,
 }
