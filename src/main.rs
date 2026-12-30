@@ -21,7 +21,11 @@ use endlessh::{
 use endlessh::EndlesshStats;
 
 #[cfg(unix)]
-use {mio::net::UnixListener, std::fs::remove_file};
+use {
+    mio::net::UnixListener,
+    std::fs::{remove_file, symlink_metadata},
+    std::os::unix::fs::FileTypeExt,
+};
 
 #[cfg(unix)]
 use endlessh::{signals::SignalHandler, PlainTextStats};
@@ -88,7 +92,9 @@ impl ListenerAddress {
             }
             #[cfg(unix)]
             ListenerAddress::Unix(path) => {
-                let _ = remove_file(path);
+                if symlink_metadata(path).is_ok_and(|m| m.file_type().is_socket()) {
+                    let _ = remove_file(path);
+                }
                 AnyListener::from(UnixListener::bind(path).map_err(|e| bind_error(purpose, e))?)
             }
             #[cfg(not(unix))]
