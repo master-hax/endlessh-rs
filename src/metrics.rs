@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::io::ErrorKind;
 use std::io::{Read, Write};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use httparse::Request;
 use mio::Poll;
@@ -17,6 +17,7 @@ use crate::EndlesshStats;
 
 const METRIC_HTTP_REQUEST_MAX_SIZE: usize = 8192;
 const METRIC_HTTP_MAX_HEADERS: usize = 32;
+const METRIC_CLIENT_TIMEOUT: Duration = Duration::from_secs(10);
 
 const HTTP_404_RESPONSE: &str = "HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n";
 const HTTP_405_RESPONSE: &str = "HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\n\r\n";
@@ -32,6 +33,7 @@ enum MetricRequestStatus {
 
 struct HttpClient<Stream: MioStream> {
     stream: Stream,
+    connected_time: Instant,
     connection_status: MetricRequestStatus,
 }
 
@@ -166,10 +168,11 @@ impl<Listener: MioListener> MetricServer<Listener> {
         event: &event::Event,
         poll: &mut Poll,
         response: &impl ToString,
+        now: &Instant,
     ) -> bool {
         if self.listener_token == event.token() {
             self.listener_accept_available = true;
-            self.try_accept_new_connections(poll);
+            self.try_accept_new_connections(poll, now);
             true
         } else if let Some((client_token, client)) =
             self.current_connections.remove_entry(&event.token())
@@ -184,14 +187,36 @@ impl<Listener: MioListener> MetricServer<Listener> {
                 self.stats.connections_closed += 1;
             }
             // in case the number of clients dropped from the max
-            self.try_accept_new_connections(poll);
+            self.try_accept_new_connections(poll, now);
             true
         } else {
             false
         }
     }
 
-    fn try_accept_new_connections(&mut self, poll: &mut Poll) {
+    pub fn handle_wakeup(&mut self, poll: &mut Poll, now: &Instant) -> Option<Duration> {
+        let elapsed = |client: &HttpClient<_>| now.duration_since(client.connected_time);
+        let mut any_closed = false;
+        for (token, client) in self
+            .current_connections
+            .extract_if(|_, client| elapsed(client) >= METRIC_CLIENT_TIMEOUT)
+        {
+            Self::close(poll, client);
+            self.available_connections.push_back(token);
+            self.stats.connections_closed += 1;
+            any_closed = true;
+        }
+        if any_closed {
+            // otherwise waiting clients are stuck until the next metrics event
+            self.try_accept_new_connections(poll, now);
+        }
+        self.current_connections
+            .values()
+            .map(|client| METRIC_CLIENT_TIMEOUT.saturating_sub(elapsed(client)))
+            .min()
+    }
+
+    fn try_accept_new_connections(&mut self, poll: &mut Poll, now: &Instant) {
         while self.listener_accept_available && !self.available_connections.is_empty() {
             // due to https://github.com/rust-lang/rust/issues/53667
 
@@ -212,6 +237,7 @@ impl<Listener: MioListener> MetricServer<Listener> {
                     }
                     let new_client = HttpClient {
                         stream,
+                        connected_time: *now,
                         connection_status: MetricRequestStatus::ReadingRequest(0),
                     };
 
@@ -333,6 +359,7 @@ impl<Listener: MioListener> MetricServer<Listener> {
 mod tests {
     use super::*;
     use crate::listener::HostDescription;
+    use crate::tests::{OneShotListener, TestStream};
     use mio::Registry;
     use openmetrics_parser::openmetrics::parse_openmetrics;
     use openmetrics_parser::OpenMetricsValue;
@@ -432,6 +459,7 @@ mod tests {
         };
         let client = HttpClient {
             stream,
+            connected_time: Instant::now(),
             connection_status: MetricRequestStatus::WritingResponse(
                 Cow::Owned(body.clone().into_bytes()),
                 0,
@@ -454,6 +482,69 @@ mod tests {
             body.as_bytes(),
             "response body must not be truncated by a WouldBlock that occurs mid-write"
         );
+    }
+
+    #[test]
+    fn timed_out_client_is_replaced_by_waiting_one() {
+        let mut poll = Poll::new().unwrap();
+        let listener = OneShotListener {
+            stream: RefCell::new(Some(TestStream::Blocked)),
+        };
+        let mut server = MetricServer::new(&poll, listener, Token(0), 1..2).unwrap();
+        let start = Instant::now();
+        server.listener_accept_available = true;
+        server.try_accept_new_connections(&mut poll, &start);
+        server.listener.stream.replace(Some(TestStream::Blocked));
+
+        let almost = METRIC_CLIENT_TIMEOUT - Duration::from_millis(1);
+        assert_eq!(
+            server.handle_wakeup(&mut poll, &(start + almost)),
+            Some(Duration::from_millis(1))
+        );
+        assert_eq!(server.stats.connections_opened, 1);
+        assert_eq!(server.stats.connections_closed, 0);
+
+        assert_eq!(
+            server.handle_wakeup(&mut poll, &(start + METRIC_CLIENT_TIMEOUT)),
+            Some(METRIC_CLIENT_TIMEOUT)
+        );
+        assert_eq!(server.stats.connections_opened, 2);
+        assert_eq!(server.stats.connections_closed, 1);
+
+        assert_eq!(
+            server.handle_wakeup(&mut poll, &(start + METRIC_CLIENT_TIMEOUT * 2)),
+            None
+        );
+        assert_eq!(server.stats.connections_closed, 2);
+    }
+
+    #[test]
+    fn only_timed_out_clients_are_closed() {
+        let mut poll = Poll::new().unwrap();
+        let listener = OneShotListener {
+            stream: RefCell::new(None),
+        };
+        let mut server = MetricServer::new(&poll, listener, Token(0), 1..5).unwrap();
+        let start = Instant::now();
+        for seconds in [0, 0, 4, 7] {
+            server.listener.stream.replace(Some(TestStream::Blocked));
+            server.listener_accept_available = true;
+            server.try_accept_new_connections(&mut poll, &(start + Duration::from_secs(seconds)));
+        }
+        assert_eq!(server.stats.connections_opened, 4);
+
+        assert_eq!(
+            server.handle_wakeup(&mut poll, &(start + METRIC_CLIENT_TIMEOUT)),
+            Some(Duration::from_secs(4))
+        );
+        assert_eq!(server.stats.connections_closed, 2);
+        let mut remaining: Vec<_> = server
+            .current_connections
+            .values()
+            .map(|client| (client.connected_time - start).as_secs())
+            .collect();
+        remaining.sort();
+        assert_eq!(remaining, [4, 7]);
     }
 
     #[test]

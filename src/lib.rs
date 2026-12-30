@@ -625,7 +625,7 @@ mod tests {
     // a stream that is either already closed (write returns Ok(0)) or records how
     // many times it has been written to - used so the originally-queued connection
     // and its fresh replacement can share one EndlesshServer's Stream type
-    enum TestStream {
+    pub(crate) enum TestStream {
         Closed,
         Blocked,
         Recording(std::rc::Rc<std::cell::Cell<usize>>),
@@ -672,8 +672,8 @@ mod tests {
     }
 
     // a listener that hands out exactly one fresh connection, then blocks
-    struct OneShotListener {
-        stream: std::cell::RefCell<Option<TestStream>>,
+    pub(crate) struct OneShotListener {
+        pub(crate) stream: std::cell::RefCell<Option<TestStream>>,
     }
 
     impl event::Source for OneShotListener {

@@ -211,7 +211,7 @@ fn event_loop(
                             .unwrap_or(&disabled_ssh_stats),
                         metrics: m.stats(),
                     };
-                    m.try_handle_event(event, &mut poll, &openmetrics_stats)
+                    m.try_handle_event(event, &mut poll, &openmetrics_stats, &loop_time)
                 }) => {}
                 #[cfg(unix)]
                 _ if {
@@ -242,6 +242,14 @@ fn event_loop(
         timeout = endlessh_server
             .as_mut()
             .and_then(|s| s.handle_wakeup(&loop_time));
+        #[cfg(feature = "metrics")]
+        {
+            let metrics_timeout = metric_server
+                .as_mut()
+                .and_then(|m| m.handle_wakeup(&mut poll, &loop_time));
+            // earliest timeout, ignoring `None`s
+            timeout = [timeout, metrics_timeout].into_iter().flatten().min();
+        }
     }
 }
 
