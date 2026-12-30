@@ -24,3 +24,7 @@ jobs:
       run: cargo build --verbose ${{ matrix.features }}
     - name: Run tests
       run: cargo test --verbose ${{ matrix.features }}
+    - name: Check formatting
+      run: cargo fmt --check
+    - name: Check lints
+      run: cargo clippy --all-targets ${{ matrix.features }} -- -D warnings
