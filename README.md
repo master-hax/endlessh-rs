@@ -52,6 +52,8 @@ Options:
 | I/O event notification | 🟢 `epoll`/`kqueue`/IOCP | 🟡 `poll()` | 🟢 `epoll`/`kqueue`/IOCP |
 | Connection polling | 🟢 none | 🟡 only those due to send | 🔴 all connections |
 | Memory usage | 🟢 minimal | 🟢 minimal | 🔴 unbounded |
+| Raises soft FD limit | 🟢 yes | 🔴 no | 🟢 yes |
+| Tolerates FD exhaustion | 🟢 yes | 🟡 lowers max clients | 🔴 no, exits |
 | `SIGUSR1` stats dump | 🟢 yes | 🟢 yes | 🔴 no |
 | fail2ban-compatible logs | 🟢 yes | 🟢 yes | 🟢 yes |
 | OpenMetrics/Prometheus support | 🟢 yes | 🔴 no | 🟢 yes |
