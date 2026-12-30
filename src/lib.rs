@@ -361,6 +361,11 @@ impl<Listener: MioListener> EndlesshServer<Listener> {
         mut connection: EndlesshConnection<Listener::Stream>,
         now: &Instant,
     ) -> Option<EndlesshConnection<Listener::Stream>> {
+        self.stats.trapped_time += now.duration_since(
+            connection
+                .last_send_time
+                .unwrap_or(connection.connected_time),
+        );
         match connection.stream.write(
             &self.line_buffer
                 [..self.options.banner_line_length + self.options.newline.get_data().len()],
@@ -374,12 +379,6 @@ impl<Listener: MioListener> EndlesshServer<Listener> {
                 // send (at least partially) succeeded
                 self.stats.bytes_sent += n;
                 connection.bytes_sent += n;
-                self.stats.trapped_time += now.duration_since(
-                    connection
-                        .last_send_time
-                        .unwrap_or(connection.connected_time),
-                );
-
                 connection.last_send_time = Some(*now);
                 Some(connection)
             }
@@ -628,6 +627,7 @@ mod tests {
     // and its fresh replacement can share one EndlesshServer's Stream type
     enum TestStream {
         Closed,
+        Blocked,
         Recording(std::rc::Rc<std::cell::Cell<usize>>),
     }
 
@@ -641,6 +641,7 @@ mod tests {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
             match self {
                 TestStream::Closed => Ok(0),
+                TestStream::Blocked => Err(std::io::Error::from(ErrorKind::WouldBlock)),
                 TestStream::Recording(write_count) => {
                     write_count.set(write_count.get() + 1);
                     Ok(buf.len())
@@ -745,6 +746,46 @@ mod tests {
         // banner line, rather than waiting out the full message_delay
         server.handle_wakeup(&(now + next_wakeup.unwrap()));
         assert_eq!(write_count.get(), 1);
+    }
+
+    #[test]
+    fn trapped_time_matches_connected_time() {
+        let poll = Poll::new().unwrap();
+        let listener = OneShotListener {
+            stream: std::cell::RefCell::new(None),
+        };
+        let mut server = EndlesshServer::new(
+            EndlesshOptions::default(),
+            listener,
+            Token(0),
+            &poll,
+            Verbosity::Quiet,
+        )
+        .unwrap();
+
+        let start = Instant::now();
+        let mut connection = EndlesshConnection {
+            stream: TestStream::Recording(Default::default()),
+            connected_time: start,
+            last_send_time: None,
+            bytes_sent: 0,
+        };
+        connection = server
+            .send_line(connection, &(start + Duration::from_secs(1)))
+            .unwrap();
+        assert_eq!(server.stats.trapped_time, Duration::from_secs(1));
+
+        connection.stream = TestStream::Blocked;
+        connection = server
+            .send_line(connection, &(start + Duration::from_secs(11)))
+            .unwrap();
+        assert_eq!(server.stats.trapped_time, Duration::from_secs(11));
+
+        connection.stream = TestStream::Closed;
+        assert!(server
+            .send_line(connection, &(start + Duration::from_secs(21)))
+            .is_none());
+        assert_eq!(server.stats.trapped_time, Duration::from_secs(21));
     }
 
     #[cfg(feature = "metrics")]
