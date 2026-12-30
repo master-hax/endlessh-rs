@@ -133,22 +133,47 @@ impl Default for EndlesshStats {
     }
 }
 
-impl Display for EndlesshStats {
-    fn fmt(&self, f: &mut Formatter<'_>) -> Result<(), std::fmt::Error> {
+pub struct PlainTextStats<'a> {
+    pub uptime: Duration,
+    pub ssh: &'a EndlesshStats,
+    #[cfg(feature = "metrics")]
+    pub metrics: metrics::MetricsStats,
+}
+
+impl Display for PlainTextStats<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
             concat!(
+                "endlessh_uptime_seconds: {}\n",
                 "endlessh_ssh_trapped_time_seconds: {}\n",
                 "endlessh_ssh_connections_opened: {}\n",
                 "endlessh_ssh_connections_closed: {}\n",
                 "endlessh_ssh_bytes_generated: {}\n",
                 "endlessh_ssh_bytes_sent: {}\n",
             ),
-            self.trapped_time.as_secs(),
-            self.connections_opened,
-            self.connections_closed,
-            self.bytes_generated,
-            self.bytes_sent,
+            self.uptime.as_secs(),
+            self.ssh.trapped_time.as_secs(),
+            self.ssh.connections_opened,
+            self.ssh.connections_closed,
+            self.ssh.bytes_generated,
+            self.ssh.bytes_sent,
+        )?;
+        #[cfg(feature = "metrics")]
+        write!(
+            f,
+            concat!(
+                "endlessh_metrics_connections_opened: {}\n",
+                "endlessh_metrics_connections_closed: {}\n",
+                "endlessh_metrics_requests_served: {}\n",
+                "endlessh_metrics_bytes_received: {}\n",
+                "endlessh_metrics_bytes_sent: {}\n",
+            ),
+            self.metrics.connections_opened,
+            self.metrics.connections_closed,
+            self.metrics.requests_served,
+            self.metrics.bytes_received,
+            self.metrics.bytes_sent,
         )?;
         Ok(())
     }
@@ -720,5 +745,45 @@ mod tests {
         // banner line, rather than waiting out the full message_delay
         server.handle_wakeup(&(now + next_wakeup.unwrap()));
         assert_eq!(write_count.get(), 1);
+    }
+
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn cli_stats_are_plain_text() {
+        let ssh = EndlesshStats {
+            trapped_time: Duration::from_secs(2),
+            connections_opened: 3,
+            connections_closed: 4,
+            bytes_generated: 5,
+            bytes_sent: 6,
+            ..Default::default()
+        };
+        let plaintext_stats = PlainTextStats {
+            uptime: Duration::from_secs(1),
+            ssh: &ssh,
+            metrics: metrics::MetricsStats {
+                connections_opened: 7,
+                connections_closed: 8,
+                requests_served: 9,
+                bytes_received: 10,
+                bytes_sent: 11,
+            },
+        };
+        assert_eq!(
+            plaintext_stats.to_string(),
+            concat!(
+                "endlessh_uptime_seconds: 1\n",
+                "endlessh_ssh_trapped_time_seconds: 2\n",
+                "endlessh_ssh_connections_opened: 3\n",
+                "endlessh_ssh_connections_closed: 4\n",
+                "endlessh_ssh_bytes_generated: 5\n",
+                "endlessh_ssh_bytes_sent: 6\n",
+                "endlessh_metrics_connections_opened: 7\n",
+                "endlessh_metrics_connections_closed: 8\n",
+                "endlessh_metrics_requests_served: 9\n",
+                "endlessh_metrics_bytes_received: 10\n",
+                "endlessh_metrics_bytes_sent: 11\n",
+            )
+        );
     }
 }

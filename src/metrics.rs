@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::io::ErrorKind;
 use std::io::{Read, Write};
+use std::time::Duration;
 
 use httparse::Request;
 use mio::Poll;
@@ -12,6 +13,7 @@ use mio::{
 use httparse::Status;
 
 use crate::listener::{MioListener, MioStream};
+use crate::EndlesshStats;
 
 const METRIC_HTTP_REQUEST_MAX_SIZE: usize = 8192;
 const METRIC_HTTP_MAX_HEADERS: usize = 32;
@@ -42,28 +44,58 @@ pub struct MetricsStats {
     pub bytes_sent: usize,
 }
 
-impl std::fmt::Display for MetricsStats {
+pub struct OpenMetricsStats<'a> {
+    pub uptime: Duration,
+    pub ssh: &'a EndlesshStats,
+    pub metrics: MetricsStats,
+}
+
+impl std::fmt::Display for OpenMetricsStats<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
             concat!(
-                "endlessh_metrics_connections_opened: {}\n",
-                "endlessh_metrics_connections_closed: {}\n",
-                "endlessh_metrics_requests_served: {}\n",
-                "endlessh_metrics_bytes_received: {}\n",
-                "endlessh_metrics_bytes_sent: {}\n",
+                "# TYPE endlessh_uptime_seconds gauge\n",
+                "endlessh_uptime_seconds {}\n",
+                "# TYPE endlessh_ssh_trapped_time_seconds counter\n",
+                "endlessh_ssh_trapped_time_seconds_total {}\n",
+                "# TYPE endlessh_ssh_connections_opened counter\n",
+                "endlessh_ssh_connections_opened_total {}\n",
+                "# TYPE endlessh_ssh_connections_closed counter\n",
+                "endlessh_ssh_connections_closed_total {}\n",
+                "# TYPE endlessh_ssh_bytes_generated counter\n",
+                "endlessh_ssh_bytes_generated_total {}\n",
+                "# TYPE endlessh_ssh_bytes_sent counter\n",
+                "endlessh_ssh_bytes_sent_total {}\n",
+                "# TYPE endlessh_metrics_connections_opened counter\n",
+                "endlessh_metrics_connections_opened_total {}\n",
+                "# TYPE endlessh_metrics_connections_closed counter\n",
+                "endlessh_metrics_connections_closed_total {}\n",
+                "# TYPE endlessh_metrics_requests_served counter\n",
+                "endlessh_metrics_requests_served_total {}\n",
+                "# TYPE endlessh_metrics_bytes_received counter\n",
+                "endlessh_metrics_bytes_received_total {}\n",
+                "# TYPE endlessh_metrics_bytes_sent counter\n",
+                "endlessh_metrics_bytes_sent_total {}\n",
             ),
-            self.connections_opened,
-            self.connections_closed,
-            self.requests_served,
-            self.bytes_received,
-            self.bytes_sent,
+            self.uptime.as_secs(),
+            self.ssh.trapped_time.as_secs(),
+            self.ssh.connections_opened,
+            self.ssh.connections_closed,
+            self.ssh.bytes_generated,
+            self.ssh.bytes_sent,
+            self.metrics.connections_opened,
+            self.metrics.connections_closed,
+            self.metrics.requests_served,
+            self.metrics.bytes_received,
+            self.metrics.bytes_sent,
         )
     }
 }
 
-fn generate_http_response(to_body: &impl ToString) -> String {
-    let body = to_body.to_string();
+fn generate_http_response(metrics: &impl ToString) -> String {
+    let mut body = metrics.to_string();
+    body.push_str("# EOF\n");
     format!(
         concat!(
             "HTTP/1.1 200 OK\r\n",
@@ -291,7 +323,10 @@ mod tests {
     use super::*;
     use crate::listener::HostDescription;
     use mio::Registry;
+    use openmetrics_parser::openmetrics::parse_openmetrics;
+    use openmetrics_parser::OpenMetricsValue;
     use std::cell::{Cell, RefCell};
+    use std::collections::BTreeMap;
     use std::io::{self, Write};
     use std::rc::Rc;
 
@@ -408,5 +443,63 @@ mod tests {
             body.as_bytes(),
             "response body must not be truncated by a WouldBlock that occurs mid-write"
         );
+    }
+
+    #[test]
+    fn metrics_response_is_valid_openmetrics() {
+        let ssh = EndlesshStats {
+            trapped_time: Duration::from_secs(2),
+            connections_opened: 3,
+            connections_closed: 4,
+            bytes_generated: 5,
+            bytes_sent: 6,
+            ..Default::default()
+        };
+        let response = generate_http_response(&OpenMetricsStats {
+            uptime: Duration::from_secs(1),
+            ssh: &ssh,
+            metrics: MetricsStats {
+                connections_opened: 7,
+                connections_closed: 8,
+                requests_served: 9,
+                bytes_received: 10,
+                bytes_sent: 11,
+            },
+        });
+        let (head, body) = response.split_once("\r\n\r\n").unwrap();
+        assert!(head.contains("Content-Type: application/openmetrics-text; version=1.0.0;"));
+
+        let exposition = parse_openmetrics(body)
+            .unwrap_or_else(|e| panic!("invalid openmetrics: {e}\nresponse body:\n{body}"));
+        assert!(body.ends_with("\n# EOF\n"), "metrics must end with # EOF");
+
+        let actual: BTreeMap<&str, (&str, f64)> = exposition
+            .families
+            .values()
+            .map(|family| {
+                let samples: Vec<_> = family.iter_samples().collect();
+                assert_eq!(samples.len(), 1, "samples in {}", family.family_name);
+                let value = match &samples[0].value {
+                    OpenMetricsValue::Counter(c) => ("counter", c.value.as_f64()),
+                    OpenMetricsValue::Gauge(n) => ("gauge", n.as_f64()),
+                    _ => panic!("{} must be a counter or gauge", family.family_name),
+                };
+                (family.family_name.as_str(), value)
+            })
+            .collect();
+        let expected = BTreeMap::from([
+            ("endlessh_uptime_seconds", ("gauge", 1.0)),
+            ("endlessh_ssh_trapped_time_seconds", ("counter", 2.0)),
+            ("endlessh_ssh_connections_opened", ("counter", 3.0)),
+            ("endlessh_ssh_connections_closed", ("counter", 4.0)),
+            ("endlessh_ssh_bytes_generated", ("counter", 5.0)),
+            ("endlessh_ssh_bytes_sent", ("counter", 6.0)),
+            ("endlessh_metrics_connections_opened", ("counter", 7.0)),
+            ("endlessh_metrics_connections_closed", ("counter", 8.0)),
+            ("endlessh_metrics_requests_served", ("counter", 9.0)),
+            ("endlessh_metrics_bytes_received", ("counter", 10.0)),
+            ("endlessh_metrics_bytes_sent", ("counter", 11.0)),
+        ]);
+        assert_eq!(actual, expected);
     }
 }

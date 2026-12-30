@@ -24,10 +24,10 @@ use endlessh::EndlesshStats;
 use {mio::net::UnixListener, std::fs::remove_file};
 
 #[cfg(unix)]
-use endlessh::signals::SignalHandler;
+use endlessh::{signals::SignalHandler, PlainTextStats};
 
 #[cfg(feature = "metrics")]
-use endlessh::metrics::{MetricServer, MetricsStats};
+use endlessh::metrics::{MetricServer, OpenMetricsStats};
 
 const PROGRAM_NAME: &str = env!("CARGO_BIN_NAME");
 
@@ -162,40 +162,6 @@ fn next_token(counter: &mut usize) -> Token {
     token
 }
 
-// process-level stats combined with ssh stats for the metrics endpoint and signal dumps
-#[cfg(any(feature = "metrics", unix))]
-struct MetricsSnapshot<'a> {
-    uptime: Duration,
-    ssh: &'a EndlesshStats,
-    #[cfg(feature = "metrics")]
-    metrics: MetricsStats,
-}
-
-#[cfg(feature = "metrics")]
-impl std::fmt::Display for MetricsSnapshot<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "endlessh_uptime_seconds: {}\n{}{}",
-            self.uptime.as_secs(),
-            self.ssh,
-            self.metrics
-        )
-    }
-}
-
-#[cfg(all(not(feature = "metrics"), unix))]
-impl std::fmt::Display for MetricsSnapshot<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "endlessh_uptime_seconds: {}\n{}",
-            self.uptime.as_secs(),
-            self.ssh
-        )
-    }
-}
-
 fn event_loop(
     mut poll: Poll,
     mut events: Events,
@@ -224,7 +190,7 @@ fn event_loop(
                     .is_some_and(|s| s.try_handle_event(event, &loop_time)) => {}
                 #[cfg(feature = "metrics")]
                 _ if metric_server.as_mut().is_some_and(|m| {
-                    let snapshot = MetricsSnapshot {
+                    let openmetrics_stats = OpenMetricsStats {
                         uptime: loop_time.duration_since(start_time),
                         ssh: endlessh_server
                             .as_mut()
@@ -232,11 +198,11 @@ fn event_loop(
                             .unwrap_or(&disabled_ssh_stats),
                         metrics: m.stats(),
                     };
-                    m.try_handle_event(event, &mut poll, &snapshot)
+                    m.try_handle_event(event, &mut poll, &openmetrics_stats)
                 }) => {}
                 #[cfg(unix)]
                 _ if {
-                    let snapshot = MetricsSnapshot {
+                    let plaintext_stats = PlainTextStats {
                         uptime: loop_time.duration_since(start_time),
                         ssh: endlessh_server
                             .as_mut()
@@ -248,7 +214,7 @@ fn event_loop(
                             .map(|m| m.stats())
                             .unwrap_or_default(),
                     };
-                    signal_handler.try_handle_event(event, &snapshot)
+                    signal_handler.try_handle_event(event, &plaintext_stats)
                 } =>
                 {
                     if signal_handler.should_terminate() {
