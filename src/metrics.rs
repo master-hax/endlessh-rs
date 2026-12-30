@@ -56,26 +56,37 @@ impl std::fmt::Display for OpenMetricsStats<'_> {
             f,
             concat!(
                 "# TYPE endlessh_uptime_seconds gauge\n",
+                "# HELP endlessh_uptime_seconds Process uptime.\n",
                 "endlessh_uptime_seconds {}\n",
                 "# TYPE endlessh_ssh_trapped_time_seconds counter\n",
+                "# HELP endlessh_ssh_trapped_time_seconds Time spent by all trapped clients, best-effort, may be an overestimate.\n",
                 "endlessh_ssh_trapped_time_seconds_total {}\n",
                 "# TYPE endlessh_ssh_connections_opened counter\n",
+                "# HELP endlessh_ssh_connections_opened SSH connections opened.\n",
                 "endlessh_ssh_connections_opened_total {}\n",
                 "# TYPE endlessh_ssh_connections_closed counter\n",
+                "# HELP endlessh_ssh_connections_closed SSH connections closed.\n",
                 "endlessh_ssh_connections_closed_total {}\n",
                 "# TYPE endlessh_ssh_bytes_generated counter\n",
+                "# HELP endlessh_ssh_bytes_generated Random banner bytes generated, each may be sent to multiple clients.\n",
                 "endlessh_ssh_bytes_generated_total {}\n",
                 "# TYPE endlessh_ssh_bytes_sent counter\n",
+                "# HELP endlessh_ssh_bytes_sent Bytes sent to SSH clients.\n",
                 "endlessh_ssh_bytes_sent_total {}\n",
                 "# TYPE endlessh_metrics_connections_opened counter\n",
+                "# HELP endlessh_metrics_connections_opened Metrics connections opened.\n",
                 "endlessh_metrics_connections_opened_total {}\n",
                 "# TYPE endlessh_metrics_connections_closed counter\n",
+                "# HELP endlessh_metrics_connections_closed Metrics connections closed.\n",
                 "endlessh_metrics_connections_closed_total {}\n",
                 "# TYPE endlessh_metrics_requests_served counter\n",
+                "# HELP endlessh_metrics_requests_served Metrics requests served.\n",
                 "endlessh_metrics_requests_served_total {}\n",
                 "# TYPE endlessh_metrics_bytes_received counter\n",
+                "# HELP endlessh_metrics_bytes_received Bytes received from metrics clients.\n",
                 "endlessh_metrics_bytes_received_total {}\n",
                 "# TYPE endlessh_metrics_bytes_sent counter\n",
+                "# HELP endlessh_metrics_bytes_sent Bytes sent to metrics clients.\n",
                 "endlessh_metrics_bytes_sent_total {}\n",
             ),
             self.uptime.as_secs(),
@@ -479,6 +490,11 @@ mod tests {
             .map(|family| {
                 let samples: Vec<_> = family.iter_samples().collect();
                 assert_eq!(samples.len(), 1, "samples in {}", family.family_name);
+                assert!(
+                    !family.help.is_empty(),
+                    "no help for {}",
+                    family.family_name
+                );
                 let value = match &samples[0].value {
                     OpenMetricsValue::Counter(c) => ("counter", c.value.as_f64()),
                     OpenMetricsValue::Gauge(n) => ("gauge", n.as_f64()),
