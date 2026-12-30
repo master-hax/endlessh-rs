@@ -44,7 +44,7 @@ impl std::fmt::Display for HostDescription {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             HostDescription::Unix => write!(f, "unix"),
-            HostDescription::Ip(ip) => write!(f, "{ip}"),
+            HostDescription::Ip(ip) => write!(f, "{}", ip.to_canonical()),
             HostDescription::Unknown => write!(f, "unknown"),
         }
     }
@@ -256,6 +256,23 @@ impl MioStream for AnyStream {
             AnyStream::Tcp(s, _) => s.raw_fd(),
             #[cfg(unix)]
             AnyStream::Unix(s) => s.raw_fd(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ipv4_mapped_addresses_are_displayed_as_ipv4() {
+        for (ip, expected) in [
+            ("::ffff:192.0.2.1", "192.0.2.1"),
+            ("192.0.2.1", "192.0.2.1"),
+            ("2001:db8::1", "2001:db8::1"),
+        ] {
+            let host = HostDescription::Ip(ip.parse().unwrap());
+            assert_eq!(host.to_string(), expected);
         }
     }
 }
