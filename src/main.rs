@@ -4,13 +4,14 @@
  */
 
 use std::borrow::Cow;
-use std::io::ErrorKind::Interrupted;
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::io::ErrorKind::{AddrInUse, Interrupted};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::path::PathBuf;
 
 use clap::Parser;
 use mio::net::TcpListener;
 use mio::{Events, Poll, Token};
+use socket2::{Domain, Socket, Type};
 use std::time::{Duration, Instant};
 
 use endlessh::{
@@ -38,6 +39,8 @@ const PROGRAM_NAME: &str = env!("CARGO_BIN_NAME");
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
 enum ListenerAddress {
     Ip(SocketAddr),
+    Ip4(SocketAddrV4),
+    Ip6(SocketAddrV6),
     Unix(PathBuf),
     Disabled,
 }
@@ -45,17 +48,20 @@ enum ListenerAddress {
 impl std::str::FromStr for ListenerAddress {
     type Err = String;
     fn from_str(v: &str) -> Result<ListenerAddress, String> {
+        let bad_address = |e| format!("bad ip address - {}", e);
         if v == "disabled" {
             Ok(ListenerAddress::Disabled)
         } else if let Some(addr) = v.strip_prefix("ip:") {
-            addr.parse::<SocketAddr>()
-                .map(ListenerAddress::Ip)
-                .map_err(|e| format!("bad ip address - {}", e))
+            addr.parse().map(ListenerAddress::Ip).map_err(bad_address)
+        } else if let Some(addr) = v.strip_prefix("ip4:") {
+            addr.parse().map(ListenerAddress::Ip4).map_err(bad_address)
+        } else if let Some(addr) = v.strip_prefix("ip6:") {
+            addr.parse().map(ListenerAddress::Ip6).map_err(bad_address)
         } else if let Some(path) = v.strip_prefix("unix:") {
             Ok(ListenerAddress::Unix(PathBuf::from(path)))
         } else {
             Err(
-                "listener must be of the form \"disabled|ip:<socketaddr>|unix:<socketpath>\""
+                "listener must be of the form \"disabled|ip:<socketaddr>|ip4:<socketaddr>|ip6:<socketaddr>|unix:<socketpath>\""
                     .to_string(),
             )
         }
@@ -67,6 +73,12 @@ impl std::fmt::Display for ListenerAddress {
         match self {
             ListenerAddress::Ip(i) => {
                 write!(f, "ip:{}", i)
+            }
+            ListenerAddress::Ip4(i) => {
+                write!(f, "ip4:{}", i)
+            }
+            ListenerAddress::Ip6(i) => {
+                write!(f, "ip6:{}", i)
             }
             ListenerAddress::Unix(p) => {
                 write!(f, "unix:{}", p.display())
@@ -83,12 +95,48 @@ fn bind_error(purpose: &str, e: std::io::Error) -> EndlesshFatalError {
     std::io::Error::new(e.kind(), format!("failed to bind {purpose} socket: {e}")).into()
 }
 
+fn bind_tcp(address: SocketAddr, dual_stack: bool) -> std::io::Result<AnyListener> {
+    let socket = Socket::new(Domain::for_address(address), Type::STREAM, None)?;
+    if address.is_ipv6() {
+        // always set this, because the default differs between systems: ipv6 sockets
+        // usually accept ipv4 clients too on linux, but not on windows
+        socket.set_only_v6(!dual_stack)?;
+    }
+    // on windows this would let other programs take over the port
+    #[cfg(not(windows))]
+    socket.set_reuse_address(true)?;
+    socket.set_nonblocking(true)?;
+    socket.bind(&address.into())?;
+    socket.listen(128)?;
+    Ok(TcpListener::from_std(socket.into()).into())
+}
+
 impl ListenerAddress {
     fn bind(&self, purpose: &str) -> Result<Option<AnyListener>, EndlesshFatalError> {
         let listener = match self {
             ListenerAddress::Disabled => return Ok(None),
             ListenerAddress::Ip(ip) => {
-                AnyListener::from(TcpListener::bind(*ip).map_err(|e| bind_error(purpose, e))?)
+                // NOTE: `0.0.0.0` is replaced with `[::]` here, because only an ipv6 socket can
+                // accept both ipv4 and ipv6 clients. `0.0.0.0` is only used if that fails
+                let address = if ip.ip() == Ipv4Addr::UNSPECIFIED {
+                    SocketAddr::from((Ipv6Addr::UNSPECIFIED, ip.port()))
+                } else {
+                    *ip
+                };
+                match bind_tcp(address, true) {
+                    Err(e) if address != *ip && e.kind() != AddrInUse => {
+                        eprintln!("failed to listen on ipv6, using ipv4 only: {}", e);
+                        bind_tcp(*ip, false)
+                    }
+                    result => result,
+                }
+                .map_err(|e| bind_error(purpose, e))?
+            }
+            ListenerAddress::Ip4(ip) => {
+                bind_tcp((*ip).into(), false).map_err(|e| bind_error(purpose, e))?
+            }
+            ListenerAddress::Ip6(ip) => {
+                bind_tcp((*ip).into(), false).map_err(|e| bind_error(purpose, e))?
             }
             #[cfg(unix)]
             ListenerAddress::Unix(path) => {
@@ -118,7 +166,7 @@ struct Args {
     #[arg(
         long,
         default_value_t=ListenerAddress::Ip(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(0, 0, 0, 0), 2222))),
-        help = "address to accept ssh connections on, in the form \"disabled\", \"ip:<socketaddr>\", or \"unix:<socketpath>\""
+        help = "ssh listen address: disabled, ip[4|6]:<addr>:<port>, or unix:<path>"
     )]
     ssh_listen_address: ListenerAddress,
     #[arg(
@@ -143,7 +191,7 @@ struct Args {
     #[arg(
         long,
         default_value_t = ListenerAddress::Disabled,
-        help = "address to serve openmetrics/prometheus stats on, in the form \"disabled\", \"ip:<socketaddr>\", or \"unix:<socketpath>\""
+        help = "prometheus metrics listen address: disabled, ip[4|6]:<addr>:<port>, or unix:<path>"
     )]
     metrics_listen_address: ListenerAddress,
     #[cfg(feature = "metrics")]
@@ -339,5 +387,27 @@ fn main() {
     if let Err(e) = run(args) {
         eprintln!("{}: {}", PROGRAM_NAME, e);
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn listener_addresses_are_parsed_strictly() {
+        for valid in [
+            "disabled",
+            "ip:0.0.0.0:22",
+            "ip:[::]:22",
+            "ip4:0.0.0.0:22",
+            "ip6:[::]:22",
+        ] {
+            let address = valid.parse::<ListenerAddress>().unwrap();
+            assert_eq!(address.to_string(), valid);
+        }
+        for invalid in ["ip4:[::]:22", "ip6:192.0.2.1:22", "ip:22", "0.0.0.0:22"] {
+            assert!(invalid.parse::<ListenerAddress>().is_err(), "{invalid}");
+        }
     }
 }

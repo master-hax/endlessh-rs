@@ -18,7 +18,7 @@ Usage: endlessh-rs[.exe] [OPTIONS]
 
 Options:
       --ssh-listen-address <SSH_LISTEN_ADDRESS>
-          address to accept ssh connections on, in the form "disabled", "ip:<socketaddr>", or "unix:<socketpath>" [default: ip:0.0.0.0:2222]
+          ssh listen address: disabled, ip[4|6]:<addr>:<port>, or unix:<path> [default: ip:0.0.0.0:2222]
       --ssh-banner-line-length <SSH_BANNER_LINE_LENGTH>
           length, in bytes, of each randomly generated banner line sent to ssh clients [default: 32]
       --ssh-max-clients <SSH_MAX_CLIENTS>
@@ -26,7 +26,7 @@ Options:
       --ssh-message-delay-ms <SSH_MESSAGE_DELAY_MS>
           delay, in milliseconds, between banner lines sent to each trapped ssh client [default: 10000]
       --metrics-listen-address <METRICS_LISTEN_ADDRESS>
-          address to serve openmetrics/prometheus stats on, in the form "disabled", "ip:<socketaddr>", or "unix:<socketpath>" [default: disabled]
+          prometheus metrics listen address: disabled, ip[4|6]:<addr>:<port>, or unix:<path> [default: disabled]
       --metrics-max-clients <METRICS_MAX_CLIENTS>
           maximum number of concurrent metrics http clients to serve at once [default: 3]
   -v, --verbose...
@@ -36,6 +36,21 @@ Options:
   -V, --version
           Print version
 ```
+
+### IPv4 and IPv6
+
+When listening on all addresses (`0.0.0.0` or `[::]`), `ip:` accepts both IPv4 and IPv6 clients. Use `ip4:` or `ip6:` to accept only one or the other.
+
+| Address | IPv4 clients | IPv6 clients |
+|---------|--------------|--------------|
+| `ip:0.0.0.0:2222` | yes | yes |
+| `ip:[::]:2222` | yes | yes |
+| `ip4:0.0.0.0:2222` | yes | no |
+| `ip6:[::]:2222` | no | yes |
+| `ip4:[::]:2222` | error | error |
+| `ip6:0.0.0.0:2222` | error | error |
+
+`ip:0.0.0.0` falls back to IPv4 only if IPv6 is unavailable.
 
 ## Comparison with other implementations
 
