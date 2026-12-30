@@ -3,6 +3,7 @@ name = "endlessh-rs"
 version = "0.0.2"
 authors = [ "Vivek Revankar <vivek@master-hax.com>" ]
 edition = "2021"
+rust-version = "1.88"
 description = "an ssh tarpit inspired by endlessh, with optional prometheus metrics"
 readme = "README.md"
 repository = "https://github.com/master-hax/endlessh-rs.git"
