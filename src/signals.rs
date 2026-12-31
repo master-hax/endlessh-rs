@@ -42,26 +42,28 @@ impl SignalHandler {
         loop {
             match self.signals.receive() {
                 Ok(Some(Signal::Terminate)) => {
-                    eprintln!(
+                    log_stderr!(
                         "{}: received SIGTERM, shutting down\n{}",
-                        self.program_name, stats
+                        self.program_name,
+                        stats
                     );
                     self.should_terminate = true;
                     return true;
                 }
                 Ok(Some(Signal::Interrupt)) => {
-                    eprintln!(
+                    log_stderr!(
                         "{}: received SIGINT, shutting down\n{}",
-                        self.program_name, stats
+                        self.program_name,
+                        stats
                     );
                     self.should_terminate = true;
                     return true;
                 }
-                Ok(Some(Signal::User1)) => eprintln!("{}", stats),
+                Ok(Some(Signal::User1)) => log_stderr!("{}", stats),
                 Ok(Some(_)) => {}
                 Ok(None) => return true,
                 Err(e) => {
-                    eprintln!("failed to read pending signal: {}", e);
+                    log_stderr!("failed to read pending signal: {}", e);
                     return true;
                 }
             }

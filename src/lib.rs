@@ -7,6 +7,26 @@ use std::collections::VecDeque;
 use std::fmt::Formatter;
 use std::io::{ErrorKind, Write};
 
+/// like `println!`, but ignores errors instead of panicking when stdout is closed
+#[doc(hidden)]
+#[macro_export]
+macro_rules! log_stdout {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stdout(), $($arg)*);
+    }};
+}
+
+/// like `eprintln!`, but ignores errors instead of panicking when stderr is closed
+#[doc(hidden)]
+#[macro_export]
+macro_rules! log_stderr {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
+
 mod listener;
 use listener::{is_retryable_accept_error, Listeners};
 pub use listener::{AnyListener, HostDescription, MioListener, MioStream, MAX_LISTENERS};
@@ -313,7 +333,7 @@ impl<Listener: MioListener> EndlesshServer<Listener> {
                     Ok(stream) => {
                         stream.shrink_receive_buffer();
                         if self.verbosity >= Verbosity::Info {
-                            println!(
+                            log_stdout!(
                                 "{} ACCEPT host={}{}{} n={}/{}",
                                 log_timestamp(),
                                 stream.host_description(),
@@ -344,7 +364,7 @@ impl<Listener: MioListener> EndlesshServer<Listener> {
                     }
                     Err(e) if is_retryable_accept_error(&e) => {}
                     Err(e) => {
-                        eprintln!("failed to accept ssh connection: {}", e);
+                        log_stderr!("failed to accept ssh connection: {}", e);
                         break;
                     }
                 };
@@ -402,7 +422,7 @@ impl<Listener: MioListener> EndlesshServer<Listener> {
 
     fn log_close(&self, connection: &EndlesshConnection<Listener::Stream>, now: &Instant) {
         if self.verbosity >= Verbosity::Info {
-            println!(
+            log_stdout!(
                 "{} CLOSE host={}{}{} time={:.3} bytes={}",
                 log_timestamp(),
                 connection.stream.host_description(),

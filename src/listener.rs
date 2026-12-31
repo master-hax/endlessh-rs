@@ -127,7 +127,7 @@ pub trait MioStream: Read + Write + event::Source {
 #[cfg(unix)]
 fn set_recv_buffer_floor(socket: &impl std::os::fd::AsFd) {
     if let Err(e) = socket2::SockRef::from(socket).set_recv_buffer_size(1) {
-        eprintln!("failed to shrink receive buffer: {}", e);
+        log_stderr!("failed to shrink receive buffer: {}", e);
     }
 }
 

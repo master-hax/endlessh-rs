@@ -228,7 +228,7 @@ impl<Listener: MioListener> MetricServer<Listener> {
                             poll.registry()
                                 .register(&mut stream, token, Interest::READABLE)
                         {
-                            eprintln!("failed to register metrics client: {}", e);
+                            log_stderr!("failed to register metrics client: {}", e);
                             self.available_connections.push_back(token);
                             continue;
                         }
@@ -248,7 +248,7 @@ impl<Listener: MioListener> MetricServer<Listener> {
                     Err(e) => {
                         // don't crash on a transient accept() failure - break instead of
                         // clearing accept_available in case readiness is edge-triggered
-                        eprintln!("failed to accept metrics connection: {}", e);
+                        log_stderr!("failed to accept metrics connection: {}", e);
                         break;
                     }
                 }
@@ -262,7 +262,7 @@ impl<Listener: MioListener> MetricServer<Listener> {
         mut client: HttpClient<Listener::Stream>,
     ) -> Option<HttpClient<Listener::Stream>> {
         if let Err(e) = poll.registry().deregister(&mut client.stream) {
-            eprintln!("failed to deregister metrics client: {}", e);
+            log_stderr!("failed to deregister metrics client: {}", e);
         }
         None
     }
@@ -278,7 +278,7 @@ impl<Listener: MioListener> MetricServer<Listener> {
             .registry()
             .reregister(&mut client.stream, *token, Interest::WRITABLE)
         {
-            eprintln!("failed to reregister metrics client: {}", e);
+            log_stderr!("failed to reregister metrics client: {}", e);
             return Self::close(poll, client);
         }
         client.connection_status = MetricRequestStatus::WritingResponse(response, 0);
@@ -346,7 +346,7 @@ impl<Listener: MioListener> MetricServer<Listener> {
                     }
                 }
                 if let Err(e) = poll.registry().deregister(&mut client.stream) {
-                    eprintln!("failed to deregister metrics client: {}", e);
+                    log_stderr!("failed to deregister metrics client: {}", e);
                 }
                 None
             }

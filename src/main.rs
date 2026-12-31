@@ -15,7 +15,8 @@ use socket2::{Domain, Socket, Type};
 use std::time::{Duration, Instant};
 
 use endlessh::{
-    AnyListener, EndlesshFatalError, EndlesshOptions, EndlesshServer, NewLine, Verbosity,
+    log_stderr, AnyListener, EndlesshFatalError, EndlesshOptions, EndlesshServer, NewLine,
+    Verbosity,
 };
 
 #[cfg(any(feature = "metrics", unix))]
@@ -125,7 +126,7 @@ impl ListenerAddress {
                 };
                 match bind_tcp(address, true) {
                     Err(e) if address != *ip && e.kind() != AddrInUse => {
-                        eprintln!("failed to listen on ipv6, using ipv4 only: {}", e);
+                        log_stderr!("failed to listen on ipv6, using ipv4 only: {}", e);
                         bind_tcp(*ip, false)
                     }
                     result => result,
@@ -152,9 +153,11 @@ impl ListenerAddress {
                 )))
             }
         };
-        eprintln!(
+        log_stderr!(
             "{} listening for {} connections on {}",
-            PROGRAM_NAME, purpose, self
+            PROGRAM_NAME,
+            purpose,
+            self
         );
         Ok(Some(listener))
     }
@@ -229,7 +232,7 @@ struct Args {
 #[cfg(unix)]
 fn raise_file_descriptor_limit() {
     if let Err(e) = rlimit::increase_nofile_limit(u64::MAX) {
-        eprintln!("failed to raise file descriptor limit: {}", e);
+        log_stderr!("failed to raise file descriptor limit: {}", e);
     }
 }
 
@@ -249,7 +252,7 @@ fn event_loop(
     loop {
         if let Err(err) = poll.poll(&mut events, timeout) {
             if err.kind() != Interrupted {
-                eprintln!("failed to poll: {}", err);
+                log_stderr!("failed to poll: {}", err);
             }
             continue;
         }
@@ -396,7 +399,7 @@ fn run(args: &Args) -> Result<(), EndlesshFatalError> {
 fn main() {
     let args = &Args::parse();
     if let Err(e) = run(args) {
-        eprintln!("{}: {}", PROGRAM_NAME, e);
+        log_stderr!("{}: {}", PROGRAM_NAME, e);
         std::process::exit(1);
     }
 }
