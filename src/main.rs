@@ -200,7 +200,7 @@ struct Args {
     #[arg(
         long,
         default_value_t = 10_000,
-        help = "delay, in milliseconds, between banner lines sent to each trapped ssh client"
+        help = "approximate delay, in milliseconds, between banner lines sent to each ssh client"
     )]
     ssh_message_delay_ms: u64,
     #[cfg(feature = "metrics")]

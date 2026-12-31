@@ -24,7 +24,7 @@ Options:
       --ssh-max-clients <SSH_MAX_CLIENTS>
           maximum number of ssh clients to trap at once [default: 4096]
       --ssh-message-delay-ms <SSH_MESSAGE_DELAY_MS>
-          delay, in milliseconds, between banner lines sent to each trapped ssh client [default: 10000]
+          approximate delay, in milliseconds, between banner lines sent to each ssh client [default: 10000]
       --metrics-listen-address <METRICS_LISTEN_ADDRESS>
           prometheus metrics listen address, repeatable: disabled, ip[4|6]:<addr>:<port>, or unix:<path> [default: disabled]
       --metrics-max-clients <METRICS_MAX_CLIENTS>

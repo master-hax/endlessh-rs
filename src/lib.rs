@@ -18,6 +18,8 @@ pub mod metrics;
 pub mod signals;
 
 const SSH_LINE_BUFFER_SIZE: usize = 256;
+/// clients due within 1/n of the message delay are sent to in the same wakeup
+const SSH_GROUPING_WINDOW_DIVISOR: u32 = 10;
 
 struct LogTimestamp(jiff::Timestamp);
 
@@ -256,8 +258,16 @@ impl<Listener: MioListener> EndlesshServer<Listener> {
                     None
                 }
                 Some(last_send) => {
-                    // connection has received a line before - send if the message window has elapsed
-                    (last_send + self.options.message_delay).checked_duration_since(*now)
+                    // connection has received a line before - send if the message window has elapsed.
+                    // if already sending, include clients due soon to group them into fewer wakeups
+                    let grouping_window = if generated_line {
+                        self.options.message_delay / SSH_GROUPING_WINDOW_DIVISOR
+                    } else {
+                        Duration::ZERO
+                    };
+                    (last_send + self.options.message_delay)
+                        .checked_duration_since(*now)
+                        .filter(|wait| *wait > grouping_window)
                 }
             };
 
@@ -278,19 +288,18 @@ impl<Listener: MioListener> EndlesshServer<Listener> {
                     }
                 }
                 Some(need_to_wait) => {
-                    self.connections.push_back(connection);
+                    self.connections.push_front(connection);
                     return Some(need_to_wait);
                 }
             }
         }
-        match self.connections.front() {
-            // no connections left to wait on
-            None => None,
-            // front connection is unsent (backfilled mid-pass) - wake up right away
-            Some(c) if c.last_send_time.is_none() => Some(Duration::ZERO),
-            // all queued connections were just sent to - retry after message_delay
-            Some(_) => Some(self.options.message_delay),
-        }
+        // the front connection is always due first
+        self.connections.front().map(|c| match c.last_send_time {
+            None => Duration::ZERO,
+            Some(last_send) => {
+                (last_send + self.options.message_delay).saturating_duration_since(*now)
+            }
+        })
     }
 
     pub fn stats(&mut self) -> &EndlesshStats {
@@ -749,6 +758,117 @@ mod tests {
         // banner line, rather than waiting out the full message_delay
         server.handle_wakeup(&(now + next_wakeup.unwrap()));
         assert_eq!(write_count.get(), 1);
+    }
+
+    #[test]
+    fn wakes_up_when_the_next_client_is_due() {
+        let poll = Poll::new().unwrap();
+        let mut server = EndlesshServer::new(
+            EndlesshOptions {
+                message_delay: Duration::from_secs(10),
+                ..Default::default()
+            },
+            [OneShotListener::default()],
+            Token(0),
+            &poll,
+            Verbosity::Quiet,
+        )
+        .unwrap();
+
+        // clients connect at 0s, 3s and 6s, so they are due at 10s, 13s and 16s
+        let start = Instant::now();
+        let mut next_wakeup = None;
+        for connected in [0, 3, 6] {
+            let now = start + Duration::from_secs(connected);
+            server.listeners.get_mut(Token(0)).unwrap().accept_available = true;
+            *server
+                .listeners
+                .get_mut(Token(0))
+                .unwrap()
+                .listener
+                .stream
+                .borrow_mut() = Some(TestStream::Recording(Default::default()));
+            server.accept_new_connections(&now);
+            next_wakeup = server.handle_wakeup(&now);
+        }
+        assert_eq!(next_wakeup, Some(Duration::from_secs(4)));
+
+        let next_wakeup = server.handle_wakeup(&(start + Duration::from_secs(11)));
+        assert_eq!(next_wakeup, Some(Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn clients_due_soon_are_sent_to_in_the_same_wakeup() {
+        let poll = Poll::new().unwrap();
+        let mut server = EndlesshServer::new(
+            EndlesshOptions {
+                message_delay: Duration::from_secs(10),
+                ..Default::default()
+            },
+            [OneShotListener::default()],
+            Token(0),
+            &poll,
+            Verbosity::Quiet,
+        )
+        .unwrap();
+
+        // due at 10s, 11s and 12s
+        let start = Instant::now();
+        let write_counts = [0, 1, 2].map(|last_send| {
+            let write_count = std::rc::Rc::new(std::cell::Cell::new(0));
+            server.connections.push_back(EndlesshConnection {
+                stream: TestStream::Recording(write_count.clone()),
+                connected_time: start,
+                last_send_time: Some(start + Duration::from_secs(last_send)),
+                bytes_sent: 0,
+            });
+            write_count
+        });
+
+        // nobody is due yet, so nobody is sent to early
+        let next_wakeup = server.handle_wakeup(&(start + Duration::from_secs(9)));
+        assert_eq!(write_counts.each_ref().map(|count| count.get()), [0, 0, 0]);
+        assert_eq!(next_wakeup, Some(Duration::from_secs(1)));
+
+        let next_wakeup = server.handle_wakeup(&(start + Duration::from_secs(10)));
+        assert_eq!(write_counts.map(|count| count.get()), [1, 1, 0]);
+        assert_eq!(next_wakeup, Some(Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn backfilled_connection_does_not_delay_clients_that_are_due() {
+        let poll = Poll::new().unwrap();
+        let listener = OneShotListener {
+            stream: Some(TestStream::Recording(Default::default())).into(),
+            ..Default::default()
+        };
+        let mut server = EndlesshServer::new(
+            EndlesshOptions::default(),
+            [listener],
+            Token(0),
+            &poll,
+            Verbosity::Quiet,
+        )
+        .unwrap();
+        server.listeners.get_mut(Token(0)).unwrap().accept_available = true;
+
+        let start = Instant::now();
+        for stream in [
+            TestStream::Closed,
+            TestStream::Recording(Default::default()),
+            TestStream::Recording(Default::default()),
+        ] {
+            server.connections.push_back(EndlesshConnection {
+                stream,
+                connected_time: start,
+                last_send_time: Some(start),
+                bytes_sent: 0,
+            });
+        }
+
+        // the replacement for the closed connection uses up the last client's visit
+        let now = start + server.options.message_delay + Duration::from_secs(1);
+        assert_eq!(server.handle_wakeup(&now), Some(Duration::ZERO));
     }
 
     #[test]
