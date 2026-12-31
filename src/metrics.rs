@@ -295,43 +295,45 @@ impl<Listener: MioListener> MetricServer<Listener> {
         match &mut client.connection_status {
             MetricRequestStatus::ReadingRequest(current_position) => {
                 let request_buffer = &mut self.request_buffers[token.0 - self.client_token_start];
-                // bounded read - can't overflow `request_buffer`, unlike `std::io::copy`
-                match client.stream.read(&mut request_buffer[*current_position..]) {
-                    Ok(0) => return Self::close(poll, client),
-                    Ok(n) => {
-                        *current_position += n;
-                        self.stats.bytes_received += n;
-                    }
-                    Err(e) if e.kind() == ErrorKind::WouldBlock => {}
-                    Err(_e) => return Self::close(poll, client),
-                };
-                let request_too_big = *current_position >= request_buffer.len();
-                let mut headers = [httparse::EMPTY_HEADER; METRIC_HTTP_MAX_HEADERS];
-                let mut request_parser = Request::new(&mut headers);
-                let response: Cow<'static, [u8]> =
-                    match request_parser.parse(&request_buffer[..*current_position]) {
-                        // request too big for our buffer, or has too many header fields
-                        Ok(Status::Partial) if request_too_big => {
-                            Cow::Borrowed(HTTP_431_RESPONSE.as_bytes())
+                loop {
+                    // bounded read - can't overflow `request_buffer`, unlike `std::io::copy`
+                    match client.stream.read(&mut request_buffer[*current_position..]) {
+                        Ok(0) => return Self::close(poll, client),
+                        Ok(n) => {
+                            *current_position += n;
+                            self.stats.bytes_received += n;
                         }
-                        Err(httparse::Error::TooManyHeaders) => {
-                            Cow::Borrowed(HTTP_431_RESPONSE.as_bytes())
-                        }
-                        Ok(Status::Partial) => return Some(client),
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => return Some(client),
                         Err(_e) => return Self::close(poll, client),
-                        // http request has completed
-                        Ok(Status::Complete(_)) => match request_parser.path {
-                            Some("/metrics") => match request_parser.method {
-                                Some("GET") => Cow::Owned(
-                                    generate_http_response(http_response_body).into_bytes(),
-                                ),
-                                _ => Cow::Borrowed(HTTP_405_RESPONSE.as_bytes()),
-                            },
-                            _ => Cow::Borrowed(HTTP_404_RESPONSE.as_bytes()),
-                        },
                     };
-                self.stats.requests_served += 1;
-                Self::respond(poll, token, client, response)
+                    let request_too_big = *current_position >= request_buffer.len();
+                    let mut headers = [httparse::EMPTY_HEADER; METRIC_HTTP_MAX_HEADERS];
+                    let mut request_parser = Request::new(&mut headers);
+                    let response: Cow<'static, [u8]> =
+                        match request_parser.parse(&request_buffer[..*current_position]) {
+                            // request too big for our buffer, or has too many header fields
+                            Ok(Status::Partial) if request_too_big => {
+                                Cow::Borrowed(HTTP_431_RESPONSE.as_bytes())
+                            }
+                            Err(httparse::Error::TooManyHeaders) => {
+                                Cow::Borrowed(HTTP_431_RESPONSE.as_bytes())
+                            }
+                            Ok(Status::Partial) => continue,
+                            Err(_e) => return Self::close(poll, client),
+                            // http request has completed
+                            Ok(Status::Complete(_)) => match request_parser.path {
+                                Some("/metrics") => match request_parser.method {
+                                    Some("GET") => Cow::Owned(
+                                        generate_http_response(http_response_body).into_bytes(),
+                                    ),
+                                    _ => Cow::Borrowed(HTTP_405_RESPONSE.as_bytes()),
+                                },
+                                _ => Cow::Borrowed(HTTP_404_RESPONSE.as_bytes()),
+                            },
+                        };
+                    self.stats.requests_served += 1;
+                    return Self::respond(poll, token, client, response);
+                }
             }
             MetricRequestStatus::WritingResponse(response, written) => {
                 while *written < response.len() {
@@ -481,6 +483,22 @@ mod tests {
             body.as_bytes(),
             "response body must not be truncated by a WouldBlock that occurs mid-write"
         );
+    }
+
+    #[test]
+    fn client_that_leaves_mid_request_is_closed() {
+        let mut poll = Poll::new().unwrap();
+        let mut server =
+            MetricServer::new(&poll, [OneShotListener::default()], Token(0), 1..2).unwrap();
+        let client = HttpClient {
+            stream: TestStream::SentThenClosed(b"GET /met"),
+            connected_time: Instant::now(),
+            connection_status: MetricRequestStatus::ReadingRequest(0),
+        };
+
+        // the data and the disconnect arrive as a single event, so there won't be another one
+        let client = server.handle_client(&mut poll, &Token(1), client, &"unused");
+        assert!(client.is_none());
     }
 
     #[test]

@@ -654,11 +654,18 @@ mod tests {
         Closed,
         Blocked,
         Recording(std::rc::Rc<std::cell::Cell<usize>>),
+        // sent some data, then disconnected
+        #[cfg(feature = "metrics")]
+        SentThenClosed(&'static [u8]),
     }
 
     impl std::io::Read for TestStream {
         fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
-            Ok(0)
+            match self {
+                #[cfg(feature = "metrics")]
+                TestStream::SentThenClosed(data) => data.read(_buf),
+                _ => Ok(0),
+            }
         }
     }
 
@@ -666,6 +673,8 @@ mod tests {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
             match self {
                 TestStream::Closed => Ok(0),
+                #[cfg(feature = "metrics")]
+                TestStream::SentThenClosed(_) => Ok(0),
                 TestStream::Blocked => Err(std::io::Error::from(ErrorKind::WouldBlock)),
                 TestStream::Recording(write_count) => {
                     write_count.set(write_count.get() + 1);
