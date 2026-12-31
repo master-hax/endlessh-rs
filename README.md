@@ -65,7 +65,7 @@ When listening on all addresses (`0.0.0.0` or `[::]`), `ip:` accepts both IPv4 a
 | Dynamic binary size | 🟡 ~1.0 MB | 🟢 ~23 KB | 🔴 ~11.6 MB |
 | OS threads | 🟢 1 | 🟢 1 | 🟡 multiple (`GOMAXPROCS`) |
 | I/O event notification | 🟢 `epoll`/`kqueue`/IOCP | 🟡 `poll()` | 🟢 `epoll`/`kqueue`/IOCP |
-| Connection polling | 🟢 none | 🟡 some | 🔴 all |
+| Polls ssh clients | 🟢 no | 🟢 no | 🔴 yes |
 | Memory usage | 🟢 minimal | 🟢 minimal | 🔴 unbounded |
 | Raises soft FD limit | 🟢 yes | 🔴 no | 🟢 yes |
 | Tolerates FD exhaustion | 🟢 yes | 🟡 lowers max clients | 🔴 no |
