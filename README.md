@@ -58,20 +58,20 @@ When listening on all addresses (`0.0.0.0` or `[::]`), `ip:` accepts both IPv4 a
 |-------------------|-------------|-------------------------------------------------|------------------------------------------------------|
 | Memory safe language | 🟢 yes (Rust) | 🔴 no (C) | 🟢 yes (Go) |
 | Windows support | 🟢 yes | 🔴 no | 🟢 yes |
-| Unix socket support | 🟢 yes, for ssh and metrics | 🔴 no | 🟡 metrics only, not ssh |
+| Unix socket support | 🟢 yes | 🔴 no | 🟡 metrics only |
 | Multiple listeners | 🟢 yes | 🔴 no | 🟡 multiple ports only |
-| Static binary support | 🟢 yes (musl target) | 🟢 yes (`-static`) | 🟢 yes (`CGO_ENABLED=0`) |
+| Static binary support | 🟢 yes | 🟢 yes | 🟢 yes |
 | Static binary size | 🟡 ~1.1 MB | 🟢 ~78 KB | 🔴 ~11.5 MB |
 | Dynamic binary size | 🟡 ~1.0 MB | 🟢 ~23 KB | 🔴 ~11.6 MB |
-| Number of OS threads | 🟢 1 | 🟢 1 | 🟡 `GOMAXPROCS` (usually = number of CPUs) |
+| OS threads | 🟢 1 | 🟢 1 | 🟡 multiple (`GOMAXPROCS`) |
 | I/O event notification | 🟢 `epoll`/`kqueue`/IOCP | 🟡 `poll()` | 🟢 `epoll`/`kqueue`/IOCP |
-| Connection polling | 🟢 none | 🟡 only those due to send | 🔴 all connections |
+| Connection polling | 🟢 none | 🟡 some | 🔴 all |
 | Memory usage | 🟢 minimal | 🟢 minimal | 🔴 unbounded |
 | Raises soft FD limit | 🟢 yes | 🔴 no | 🟢 yes |
-| Tolerates FD exhaustion | 🟢 yes | 🟡 lowers max clients | 🔴 no, exits |
+| Tolerates FD exhaustion | 🟢 yes | 🟡 lowers max clients | 🔴 no |
 | `SIGUSR1` stats dump | 🟢 yes | 🟢 yes | 🔴 no |
 | fail2ban-compatible logs | 🟢 yes | 🟢 yes | 🟢 yes |
-| OpenMetrics/Prometheus support | 🟢 yes | 🔴 no | 🟢 yes |
+| Prometheus metrics | 🟢 yes | 🔴 no | 🟢 yes |
 | License | MIT OR Apache-2.0 | Unlicense | GPLv3 |
 
 ## Building
