@@ -26,7 +26,7 @@ Options:
       --ssh-message-delay-ms <SSH_MESSAGE_DELAY_MS>
           delay, in milliseconds, between banner lines sent to each trapped ssh client [default: 10000]
       --metrics-listen-address <METRICS_LISTEN_ADDRESS>
-          prometheus metrics listen address: disabled, ip[4|6]:<addr>:<port>, or unix:<path> [default: disabled]
+          prometheus metrics listen address, repeatable: disabled, ip[4|6]:<addr>:<port>, or unix:<path> [default: disabled]
       --metrics-max-clients <METRICS_MAX_CLIENTS>
           maximum number of concurrent metrics http clients to serve at once [default: 3]
   -v, --verbose...

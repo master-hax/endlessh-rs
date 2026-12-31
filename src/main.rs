@@ -160,6 +160,22 @@ impl ListenerAddress {
     }
 }
 
+fn bind_all(
+    addresses: &[ListenerAddress],
+    purpose: &str,
+) -> Result<Vec<AnyListener>, EndlesshFatalError> {
+    if addresses.len() > 1 && addresses.contains(&ListenerAddress::Disabled) {
+        return Err(EndlesshFatalError::InvalidOptions(Cow::Borrowed(
+            "\"disabled\" cannot be combined with other listen addresses",
+        )));
+    }
+    let mut listeners = Vec::with_capacity(addresses.len());
+    for address in addresses {
+        listeners.extend(address.bind(purpose)?);
+    }
+    Ok(listeners)
+}
+
 #[derive(Parser, Clone, Debug)]
 #[command(version, about, long_about = None)]
 struct Args {
@@ -190,10 +206,10 @@ struct Args {
     #[cfg(feature = "metrics")]
     #[arg(
         long,
-        default_value_t = ListenerAddress::Disabled,
-        help = "prometheus metrics listen address: disabled, ip[4|6]:<addr>:<port>, or unix:<path>"
+        default_value = "disabled",
+        help = "prometheus metrics listen address, repeatable: disabled, ip[4|6]:<addr>:<port>, or unix:<path>"
     )]
-    metrics_listen_address: ListenerAddress,
+    metrics_listen_address: Vec<ListenerAddress>,
     #[cfg(feature = "metrics")]
     #[arg(
         long,
@@ -215,12 +231,6 @@ fn raise_file_descriptor_limit() {
     if let Err(e) = rlimit::increase_nofile_limit(u64::MAX) {
         eprintln!("failed to raise file descriptor limit: {}", e);
     }
-}
-
-fn next_token(counter: &mut usize) -> Token {
-    let token = Token(*counter);
-    *counter += 1;
-    token
 }
 
 fn event_loop(
@@ -309,17 +319,18 @@ fn run(args: &Args) -> Result<(), EndlesshFatalError> {
     let poll = Poll::new()?;
     let events = Events::with_capacity(128);
 
-    let mut token_counter = 0usize;
-    let first_ssh_listener_token = Token(token_counter);
-    token_counter += args.ssh_listen_address.len();
+    // tokens: ssh listeners, signals, metrics listeners, metrics clients
+    let first_ssh_listener_token = Token(0);
+    #[cfg(unix)]
+    let signal_token = Token(args.ssh_listen_address.len());
+    #[cfg(feature = "metrics")]
+    let first_metrics_listener_token = Token(args.ssh_listen_address.len() + 1);
+    #[cfg(feature = "metrics")]
+    let metric_client_token_start =
+        first_metrics_listener_token.0 + args.metrics_listen_address.len();
 
     #[cfg(unix)]
-    let signal_handler = SignalHandler::new(&poll, next_token(&mut token_counter), PROGRAM_NAME)?;
-
-    #[cfg(feature = "metrics")]
-    let metric_server_token = next_token(&mut token_counter);
-    #[cfg(feature = "metrics")]
-    let metric_client_token_start = next_token(&mut token_counter).0;
+    let signal_handler = SignalHandler::new(&poll, signal_token, PROGRAM_NAME)?;
 
     let ssh_options = EndlesshOptions {
         banner_line_length: args.ssh_banner_line_length,
@@ -328,17 +339,7 @@ fn run(args: &Args) -> Result<(), EndlesshFatalError> {
         newline: NewLine::LF,
     };
 
-    if args.ssh_listen_address.len() > 1
-        && args.ssh_listen_address.contains(&ListenerAddress::Disabled)
-    {
-        return Err(EndlesshFatalError::InvalidOptions(Cow::Borrowed(
-            "\"disabled\" cannot be combined with other ssh listen addresses",
-        )));
-    }
-    let mut ssh_listeners = Vec::with_capacity(args.ssh_listen_address.len());
-    for address in &args.ssh_listen_address {
-        ssh_listeners.extend(address.bind("ssh")?);
-    }
+    let ssh_listeners = bind_all(&args.ssh_listen_address, "ssh")?;
     let endlessh_server = if ssh_listeners.is_empty() {
         None
     } else {
@@ -352,18 +353,18 @@ fn run(args: &Args) -> Result<(), EndlesshFatalError> {
     };
 
     #[cfg(feature = "metrics")]
-    let metric_server = args
-        .metrics_listen_address
-        .bind("metrics")?
-        .map(|listener| {
-            MetricServer::new(
-                &poll,
-                listener,
-                metric_server_token,
-                metric_client_token_start..metric_client_token_start + args.metrics_max_clients,
-            )
-        })
-        .transpose()?;
+    let metrics_listeners = bind_all(&args.metrics_listen_address, "metrics")?;
+    #[cfg(feature = "metrics")]
+    let metric_server = if metrics_listeners.is_empty() {
+        None
+    } else {
+        Some(MetricServer::new(
+            &poll,
+            metrics_listeners,
+            first_metrics_listener_token,
+            metric_client_token_start..metric_client_token_start + args.metrics_max_clients,
+        )?)
+    };
 
     #[cfg(feature = "metrics")]
     if endlessh_server.is_none() && metric_server.is_none() {
@@ -427,6 +428,21 @@ mod tests {
                 .collect();
             assert_eq!(addresses, expected);
         }
+    }
+
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn metrics_listen_address_is_repeatable() {
+        let args = Args::try_parse_from(["endlessh-rs"]).unwrap();
+        assert_eq!(args.metrics_listen_address, [ListenerAddress::Disabled]);
+
+        let args = Args::try_parse_from([
+            "endlessh-rs",
+            "--metrics-listen-address=ip:127.0.0.1:9100",
+            "--metrics-listen-address=unix:/tmp/metrics",
+        ])
+        .unwrap();
+        assert_eq!(args.metrics_listen_address.len(), 2);
     }
 
     #[test]

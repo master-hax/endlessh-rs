@@ -12,8 +12,8 @@ use mio::{
 
 use httparse::Status;
 
-use crate::listener::{is_retryable_accept_error, MioListener, MioStream};
-use crate::EndlesshStats;
+use crate::listener::{is_retryable_accept_error, Listeners, MioListener, MioStream};
+use crate::{EndlesshFatalError, EndlesshStats};
 
 const METRIC_HTTP_REQUEST_MAX_SIZE: usize = 8192;
 const METRIC_HTTP_MAX_HEADERS: usize = 32;
@@ -122,9 +122,7 @@ fn generate_http_response(metrics: &impl ToString) -> String {
 }
 
 pub struct MetricServer<Listener: MioListener> {
-    listener: Listener,
-    listener_token: Token,
-    listener_accept_available: bool,
+    listeners: Listeners<Listener>,
     client_token_start: usize,
     available_connections: VecDeque<Token>,
     current_connections: HashMap<Token, HttpClient<Listener::Stream>>,
@@ -134,23 +132,21 @@ pub struct MetricServer<Listener: MioListener> {
 }
 
 impl<Listener: MioListener> MetricServer<Listener> {
-    /// Creates a [`MetricServer`] that serves metrics requests on `listener`.
+    /// Creates a [`MetricServer`] that serves metrics requests on all `listeners`.
+    ///
+    /// Listeners are registered with consecutive tokens, starting at `first_listener_token`.
     pub fn new(
         poll: &Poll,
-        mut listener: Listener,
-        listener_token: Token,
+        listeners: impl IntoIterator<Item = Listener>,
+        first_listener_token: Token,
         client_token_range: std::ops::Range<usize>,
-    ) -> std::io::Result<Self> {
-        poll.registry()
-            .register(&mut listener, listener_token, Interest::READABLE)?;
+    ) -> Result<Self, EndlesshFatalError> {
         let client_token_start = client_token_range.start;
         let available_connections: VecDeque<Token> =
             client_token_range.into_iter().map(Token).collect();
         let num_available = available_connections.len();
         Ok(MetricServer {
-            listener,
-            listener_token,
-            listener_accept_available: false,
+            listeners: Listeners::register(listeners, first_listener_token, poll)?,
             client_token_start,
             available_connections,
             current_connections: HashMap::with_capacity(num_available),
@@ -170,8 +166,8 @@ impl<Listener: MioListener> MetricServer<Listener> {
         response: &impl ToString,
         now: &Instant,
     ) -> bool {
-        if self.listener_token == event.token() {
-            self.listener_accept_available = true;
+        if let Some(state) = self.listeners.get_mut(event.token()) {
+            state.accept_available = true;
             self.try_accept_new_connections(poll, now);
             true
         } else if let Some((client_token, client)) =
@@ -217,42 +213,44 @@ impl<Listener: MioListener> MetricServer<Listener> {
     }
 
     fn try_accept_new_connections(&mut self, poll: &mut Poll, now: &Instant) {
-        while self.listener_accept_available && !self.available_connections.is_empty() {
-            // due to https://github.com/rust-lang/rust/issues/53667
+        for state in self.listeners.iter_mut() {
+            while state.accept_available && !self.available_connections.is_empty() {
+                // due to https://github.com/rust-lang/rust/issues/53667
 
-            match self.listener.accept_stream() {
-                Ok(mut stream) => {
-                    let token = self
-                        .available_connections
-                        .pop_front()
-                        .expect("available connections is empty");
+                match state.listener.accept_stream() {
+                    Ok(mut stream) => {
+                        let token = self
+                            .available_connections
+                            .pop_front()
+                            .expect("available connections is empty");
 
-                    if let Err(e) = poll
-                        .registry()
-                        .register(&mut stream, token, Interest::READABLE)
-                    {
-                        eprintln!("failed to register metrics client: {}", e);
-                        self.available_connections.push_back(token);
-                        continue;
+                        if let Err(e) =
+                            poll.registry()
+                                .register(&mut stream, token, Interest::READABLE)
+                        {
+                            eprintln!("failed to register metrics client: {}", e);
+                            self.available_connections.push_back(token);
+                            continue;
+                        }
+                        let new_client = HttpClient {
+                            stream,
+                            connected_time: *now,
+                            connection_status: MetricRequestStatus::ReadingRequest(0),
+                        };
+
+                        self.current_connections.insert(token, new_client);
+                        self.stats.connections_opened += 1;
                     }
-                    let new_client = HttpClient {
-                        stream,
-                        connected_time: *now,
-                        connection_status: MetricRequestStatus::ReadingRequest(0),
-                    };
-
-                    self.current_connections.insert(token, new_client);
-                    self.stats.connections_opened += 1;
-                }
-                Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                    self.listener_accept_available = false;
-                }
-                Err(e) if is_retryable_accept_error(&e) => {}
-                Err(e) => {
-                    // don't crash on a transient accept() failure - break instead of
-                    // clearing listener_accept_available in case readiness is edge-triggered
-                    eprintln!("failed to accept metrics connection: {}", e);
-                    break;
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        state.accept_available = false;
+                    }
+                    Err(e) if is_retryable_accept_error(&e) => {}
+                    Err(e) => {
+                        // don't crash on a transient accept() failure - break instead of
+                        // clearing accept_available in case readiness is edge-triggered
+                        eprintln!("failed to accept metrics connection: {}", e);
+                        break;
+                    }
                 }
             }
         }
@@ -449,7 +447,7 @@ mod tests {
         }
 
         let mut poll = Poll::new().unwrap();
-        let mut server = MetricServer::new(&poll, MockListener, Token(0), 1..2).unwrap();
+        let mut server = MetricServer::new(&poll, [MockListener], Token(0), 1..2).unwrap();
 
         let body = "hello world, this is the full metrics response body".to_string();
         let written = Rc::new(RefCell::new(Vec::new()));
@@ -492,11 +490,17 @@ mod tests {
             stream: RefCell::new(Some(TestStream::Blocked)),
             ..Default::default()
         };
-        let mut server = MetricServer::new(&poll, listener, Token(0), 1..2).unwrap();
+        let mut server = MetricServer::new(&poll, [listener], Token(0), 1..2).unwrap();
         let start = Instant::now();
-        server.listener_accept_available = true;
+        server.listeners.get_mut(Token(0)).unwrap().accept_available = true;
         server.try_accept_new_connections(&mut poll, &start);
-        server.listener.stream.replace(Some(TestStream::Blocked));
+        server
+            .listeners
+            .get_mut(Token(0))
+            .unwrap()
+            .listener
+            .stream
+            .replace(Some(TestStream::Blocked));
 
         let almost = METRIC_CLIENT_TIMEOUT - Duration::from_millis(1);
         assert_eq!(
@@ -521,17 +525,45 @@ mod tests {
     }
 
     #[test]
+    fn waiting_clients_of_any_listener_get_freed_slots() {
+        let mut poll = Poll::new().unwrap();
+        let listeners = [(); 2].map(|_| OneShotListener {
+            stream: Some(TestStream::Blocked).into(),
+            ..Default::default()
+        });
+        let mut server = MetricServer::new(&poll, listeners, Token(0), 2..3).unwrap();
+        for state in server.listeners.iter_mut() {
+            state.accept_available = true;
+        }
+
+        // the limit is shared, so the second listener's client has to wait
+        let start = Instant::now();
+        server.try_accept_new_connections(&mut poll, &start);
+        assert_eq!(server.stats.connections_opened, 1);
+
+        server.handle_wakeup(&mut poll, &(start + METRIC_CLIENT_TIMEOUT));
+        assert_eq!(server.stats.connections_closed, 1);
+        assert_eq!(server.stats.connections_opened, 2);
+    }
+
+    #[test]
     fn only_timed_out_clients_are_closed() {
         let mut poll = Poll::new().unwrap();
         let listener = OneShotListener {
             stream: RefCell::new(None),
             ..Default::default()
         };
-        let mut server = MetricServer::new(&poll, listener, Token(0), 1..5).unwrap();
+        let mut server = MetricServer::new(&poll, [listener], Token(0), 1..5).unwrap();
         let start = Instant::now();
         for seconds in [0, 0, 4, 7] {
-            server.listener.stream.replace(Some(TestStream::Blocked));
-            server.listener_accept_available = true;
+            server
+                .listeners
+                .get_mut(Token(0))
+                .unwrap()
+                .listener
+                .stream
+                .replace(Some(TestStream::Blocked));
+            server.listeners.get_mut(Token(0)).unwrap().accept_available = true;
             server.try_accept_new_connections(&mut poll, &(start + Duration::from_secs(seconds)));
         }
         assert_eq!(server.stats.connections_opened, 4);
@@ -562,8 +594,8 @@ mod tests {
                 error: Some(error).into(),
                 stream: Some(TestStream::Blocked).into(),
             };
-            let mut server = MetricServer::new(&poll, listener, Token(0), 1..2).unwrap();
-            server.listener_accept_available = true;
+            let mut server = MetricServer::new(&poll, [listener], Token(0), 1..2).unwrap();
+            server.listeners.get_mut(Token(0)).unwrap().accept_available = true;
             server.try_accept_new_connections(&mut poll, &Instant::now());
             assert_eq!(server.stats.connections_opened, 1, "after {error:?}");
         }

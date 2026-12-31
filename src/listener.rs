@@ -2,6 +2,7 @@
  * a zero cost generic, so callers don't care which transport they were bound on
  */
 
+use std::borrow::Cow;
 use std::io::{Read, Result, Write};
 use std::net::{IpAddr, SocketAddr};
 
@@ -9,7 +10,9 @@ use mio::event;
 use mio::net::{TcpListener, TcpStream};
 #[cfg(unix)]
 use mio::net::{UnixListener, UnixStream};
-use mio::{Interest, Registry, Token};
+use mio::{Interest, Poll, Registry, Token};
+
+use crate::EndlesshFatalError;
 
 pub trait MioListener: event::Source {
     type Stream: MioStream;
@@ -47,6 +50,57 @@ impl std::fmt::Display for HostDescription {
             HostDescription::Ip(ip) => write!(f, "{}", ip.to_canonical()),
             HostDescription::Unknown => write!(f, "unknown"),
         }
+    }
+}
+
+/// The maximum number of listeners each server can have.
+pub const MAX_LISTENERS: usize = 64;
+
+pub(crate) struct ListenerState<Listener: MioListener> {
+    pub(crate) listener: Listener,
+    pub(crate) accept_available: bool,
+}
+
+pub(crate) struct Listeners<Listener: MioListener> {
+    states: [Option<ListenerState<Listener>>; MAX_LISTENERS],
+    first_token: Token,
+}
+
+impl<Listener: MioListener> Listeners<Listener> {
+    /// Registers `listeners` with consecutive tokens, starting at `first_token`.
+    pub(crate) fn register(
+        listeners: impl IntoIterator<Item = Listener>,
+        first_token: Token,
+        poll: &Poll,
+    ) -> std::result::Result<Self, EndlesshFatalError> {
+        let mut states = [const { None }; MAX_LISTENERS];
+        for (i, mut listener) in listeners.into_iter().enumerate() {
+            let Some(state) = states.get_mut(i) else {
+                return Err(EndlesshFatalError::InvalidOptions(Cow::Borrowed(
+                    "too many listeners specified",
+                )));
+            };
+            let token = Token(first_token.0 + i);
+            poll.registry()
+                .register(&mut listener, token, Interest::READABLE)?;
+            *state = Some(ListenerState {
+                listener,
+                accept_available: false,
+            });
+        }
+        Ok(Listeners {
+            states,
+            first_token,
+        })
+    }
+
+    pub(crate) fn get_mut(&mut self, token: Token) -> Option<&mut ListenerState<Listener>> {
+        let index = token.0.checked_sub(self.first_token.0)?;
+        self.states.get_mut(index)?.as_mut()
+    }
+
+    pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = &mut ListenerState<Listener>> {
+        self.states.iter_mut().flatten()
     }
 }
 

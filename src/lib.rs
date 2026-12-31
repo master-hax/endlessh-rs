@@ -2,15 +2,14 @@ use std::borrow::Cow;
 use std::fmt::Display;
 use std::time::{Duration, Instant};
 
-use mio::{event, Interest};
-use mio::{Poll, Token};
+use mio::{event, Poll, Token};
 use std::collections::VecDeque;
 use std::fmt::Formatter;
 use std::io::{ErrorKind, Write};
 
 mod listener;
-use listener::is_retryable_accept_error;
-pub use listener::{AnyListener, HostDescription, MioListener, MioStream};
+use listener::{is_retryable_accept_error, Listeners};
+pub use listener::{AnyListener, HostDescription, MioListener, MioStream, MAX_LISTENERS};
 
 #[cfg(feature = "metrics")]
 pub mod metrics;
@@ -178,22 +177,13 @@ impl Display for PlainTextStats<'_> {
     }
 }
 
-/// The maximum number of listeners an [`EndlesshServer`] can have.
-pub const MAX_SSH_LISTENERS: usize = 64;
-
 pub struct EndlesshServer<Listener: MioListener> {
-    listeners: [Option<ListenerState<Listener>>; MAX_SSH_LISTENERS],
-    first_listener_token: Token,
+    listeners: Listeners<Listener>,
     line_buffer: [u8; SSH_LINE_BUFFER_SIZE],
     connections: VecDeque<EndlesshConnection<Listener::Stream>>,
     stats: EndlesshStats,
     options: EndlesshOptions,
     verbosity: Verbosity,
-}
-
-struct ListenerState<Listener: MioListener> {
-    listener: Listener,
-    accept_available: bool,
 }
 
 struct EndlesshConnection<Stream: MioStream> {
@@ -226,25 +216,8 @@ impl<Listener: MioListener> EndlesshServer<Listener> {
             .copy_from_slice(options.newline.get_data());
         let connections = VecDeque::with_capacity(options.max_clients);
 
-        let mut listener_states = [const { None }; MAX_SSH_LISTENERS];
-        for (i, mut listener) in listeners.into_iter().enumerate() {
-            let Some(state) = listener_states.get_mut(i) else {
-                return Err(EndlesshFatalError::InvalidOptions(Cow::Borrowed(
-                    "too many ssh listeners specified",
-                )));
-            };
-            let token = Token(first_listener_token.0 + i);
-            poll.registry()
-                .register(&mut listener, token, Interest::READABLE)?;
-            *state = Some(ListenerState {
-                listener,
-                accept_available: false,
-            });
-        }
-
         Ok(EndlesshServer {
-            listeners: listener_states,
-            first_listener_token,
+            listeners: Listeners::register(listeners, first_listener_token, poll)?,
             line_buffer,
             connections,
             stats: EndlesshStats::default(),
@@ -257,8 +230,7 @@ impl<Listener: MioListener> EndlesshServer<Listener> {
     pub fn try_handle_event(&mut self, event: &event::Event, now: &Instant) -> bool {
         assert!(*now >= self.stats.last_known_time, "time went backwards!");
         self.stats.last_known_time = *now;
-        let index = event.token().0.checked_sub(self.first_listener_token.0);
-        if let Some(state) = index.and_then(|i| self.listeners.get_mut(i)?.as_mut()) {
+        if let Some(state) = self.listeners.get_mut(event.token()) {
             state.accept_available = true;
             self.accept_new_connections(now);
             true
@@ -326,7 +298,7 @@ impl<Listener: MioListener> EndlesshServer<Listener> {
     }
 
     fn accept_new_connections(&mut self, now: &Instant) {
-        for state in self.listeners.iter_mut().flatten() {
+        for state in self.listeners.iter_mut() {
             while state.accept_available && self.connections.len() < self.options.max_clients {
                 match state.listener.accept_stream() {
                     Ok(stream) => {
@@ -445,7 +417,7 @@ impl<Listener: MioListener> EndlesshServer<Listener> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mio::Registry;
+    use mio::{Interest, Registry};
 
     #[derive(Clone)]
     struct BlockedStream {
@@ -626,7 +598,7 @@ mod tests {
             Verbosity::Quiet,
         )
         .unwrap();
-        server.listeners[0].as_mut().unwrap().accept_available = true;
+        server.listeners.get_mut(Token(0)).unwrap().accept_available = true;
 
         let now = Instant::now();
         for _ in 0..5 {
@@ -752,7 +724,7 @@ mod tests {
             Verbosity::Quiet,
         )
         .unwrap();
-        server.listeners[0].as_mut().unwrap().accept_available = true;
+        server.listeners.get_mut(Token(0)).unwrap().accept_available = true;
 
         let now = Instant::now();
         server.connections.push_back(EndlesshConnection {
@@ -799,7 +771,7 @@ mod tests {
                 Verbosity::Quiet,
             )
             .unwrap();
-            server.listeners[0].as_mut().unwrap().accept_available = true;
+            server.listeners.get_mut(Token(0)).unwrap().accept_available = true;
             server.accept_new_connections(&Instant::now());
             assert_eq!(server.stats.connections_opened, 1, "after {error:?}");
         }
@@ -823,7 +795,7 @@ mod tests {
             Verbosity::Quiet,
         )
         .unwrap();
-        for state in server.listeners.iter_mut().flatten() {
+        for state in server.listeners.iter_mut() {
             state.accept_available = true;
         }
 
@@ -841,7 +813,7 @@ mod tests {
     #[test]
     fn too_many_listeners_are_rejected() {
         let poll = Poll::new().unwrap();
-        for (count, accepted) in [(MAX_SSH_LISTENERS, true), (MAX_SSH_LISTENERS + 1, false)] {
+        for (count, accepted) in [(MAX_LISTENERS, true), (MAX_LISTENERS + 1, false)] {
             let server = EndlesshServer::new(
                 EndlesshOptions::default(),
                 (0..count).map(|_| OneShotListener::default()),
