@@ -8,7 +8,7 @@ features:
 * works on all platforms supported by [mio](https://github.com/tokio-rs/mio), including Windows
 * completely single threaded
 * minimal allocation
-* listens on either TCP or unix sockets
+* listens on up to 64 TCP or unix sockets
 * optional openmetrics/prometheus http server (in the same thread)
 
 ```
@@ -18,7 +18,7 @@ Usage: endlessh-rs[.exe] [OPTIONS]
 
 Options:
       --ssh-listen-address <SSH_LISTEN_ADDRESS>
-          ssh listen address: disabled, ip[4|6]:<addr>:<port>, or unix:<path> [default: ip:0.0.0.0:2222]
+          ssh listen address, repeatable: disabled, ip[4|6]:<addr>:<port>, or unix:<path> [default: ip:0.0.0.0:2222]
       --ssh-banner-line-length <SSH_BANNER_LINE_LENGTH>
           length, in bytes, of each randomly generated banner line sent to ssh clients [default: 32]
       --ssh-max-clients <SSH_MAX_CLIENTS>

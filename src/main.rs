@@ -165,10 +165,10 @@ impl ListenerAddress {
 struct Args {
     #[arg(
         long,
-        default_value_t=ListenerAddress::Ip(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(0, 0, 0, 0), 2222))),
-        help = "ssh listen address: disabled, ip[4|6]:<addr>:<port>, or unix:<path>"
+        default_value = "ip:0.0.0.0:2222",
+        help = "ssh listen address, repeatable: disabled, ip[4|6]:<addr>:<port>, or unix:<path>"
     )]
-    ssh_listen_address: ListenerAddress,
+    ssh_listen_address: Vec<ListenerAddress>,
     #[arg(
         long,
         default_value_t = 32,
@@ -310,7 +310,8 @@ fn run(args: &Args) -> Result<(), EndlesshFatalError> {
     let events = Events::with_capacity(128);
 
     let mut token_counter = 0usize;
-    let ssh_server_token = next_token(&mut token_counter);
+    let first_ssh_listener_token = Token(token_counter);
+    token_counter += args.ssh_listen_address.len();
 
     #[cfg(unix)]
     let signal_handler = SignalHandler::new(&poll, next_token(&mut token_counter), PROGRAM_NAME)?;
@@ -327,19 +328,28 @@ fn run(args: &Args) -> Result<(), EndlesshFatalError> {
         newline: NewLine::LF,
     };
 
-    let endlessh_server = args
-        .ssh_listen_address
-        .bind("ssh")?
-        .map(|listener| {
-            EndlesshServer::new(
-                ssh_options,
-                listener,
-                ssh_server_token,
-                &poll,
-                Verbosity::from(args.verbose),
-            )
-        })
-        .transpose()?;
+    if args.ssh_listen_address.len() > 1
+        && args.ssh_listen_address.contains(&ListenerAddress::Disabled)
+    {
+        return Err(EndlesshFatalError::InvalidOptions(Cow::Borrowed(
+            "\"disabled\" cannot be combined with other ssh listen addresses",
+        )));
+    }
+    let mut ssh_listeners = Vec::with_capacity(args.ssh_listen_address.len());
+    for address in &args.ssh_listen_address {
+        ssh_listeners.extend(address.bind("ssh")?);
+    }
+    let endlessh_server = if ssh_listeners.is_empty() {
+        None
+    } else {
+        Some(EndlesshServer::new(
+            ssh_options,
+            ssh_listeners,
+            first_ssh_listener_token,
+            &poll,
+            Verbosity::from(args.verbose),
+        )?)
+    };
 
     #[cfg(feature = "metrics")]
     let metric_server = args
@@ -393,6 +403,31 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ssh_listen_address_is_repeatable() {
+        for (args, expected) in [
+            (&["endlessh-rs"][..], &["ip:0.0.0.0:2222"][..]),
+            (
+                &[
+                    "endlessh-rs",
+                    "--ssh-listen-address",
+                    "ip4:0.0.0.0:22",
+                    "--ssh-listen-address",
+                    "ip6:[::]:22",
+                ],
+                &["ip4:0.0.0.0:22", "ip6:[::]:22"],
+            ),
+        ] {
+            let args = Args::try_parse_from(args).unwrap();
+            let addresses: Vec<_> = args
+                .ssh_listen_address
+                .iter()
+                .map(|a| a.to_string())
+                .collect();
+            assert_eq!(addresses, expected);
+        }
+    }
 
     #[test]
     fn listener_addresses_are_parsed_strictly() {

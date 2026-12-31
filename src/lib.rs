@@ -178,15 +178,22 @@ impl Display for PlainTextStats<'_> {
     }
 }
 
+/// The maximum number of listeners an [`EndlesshServer`] can have.
+pub const MAX_SSH_LISTENERS: usize = 64;
+
 pub struct EndlesshServer<Listener: MioListener> {
-    listener: Listener,
-    listener_token: Token,
-    listener_accept_available: bool,
+    listeners: [Option<ListenerState<Listener>>; MAX_SSH_LISTENERS],
+    first_listener_token: Token,
     line_buffer: [u8; SSH_LINE_BUFFER_SIZE],
     connections: VecDeque<EndlesshConnection<Listener::Stream>>,
     stats: EndlesshStats,
     options: EndlesshOptions,
     verbosity: Verbosity,
+}
+
+struct ListenerState<Listener: MioListener> {
+    listener: Listener,
+    accept_available: bool,
 }
 
 struct EndlesshConnection<Stream: MioStream> {
@@ -197,11 +204,13 @@ struct EndlesshConnection<Stream: MioStream> {
 }
 
 impl<Listener: MioListener> EndlesshServer<Listener> {
-    /// Creates an [`EndlesshServer`] that accepts ssh connections on `listener`.
+    /// Creates an [`EndlesshServer`] that accepts ssh connections on all `listeners`.
+    ///
+    /// Listeners are registered with consecutive tokens, starting at `first_listener_token`.
     pub fn new(
         options: EndlesshOptions,
-        mut listener: Listener,
-        listener_token: Token,
+        listeners: impl IntoIterator<Item = Listener>,
+        first_listener_token: Token,
         poll: &Poll,
         verbosity: Verbosity,
     ) -> Result<Self, EndlesshFatalError> {
@@ -217,13 +226,25 @@ impl<Listener: MioListener> EndlesshServer<Listener> {
             .copy_from_slice(options.newline.get_data());
         let connections = VecDeque::with_capacity(options.max_clients);
 
-        poll.registry()
-            .register(&mut listener, listener_token, Interest::READABLE)?;
+        let mut listener_states = [const { None }; MAX_SSH_LISTENERS];
+        for (i, mut listener) in listeners.into_iter().enumerate() {
+            let Some(state) = listener_states.get_mut(i) else {
+                return Err(EndlesshFatalError::InvalidOptions(Cow::Borrowed(
+                    "too many ssh listeners specified",
+                )));
+            };
+            let token = Token(first_listener_token.0 + i);
+            poll.registry()
+                .register(&mut listener, token, Interest::READABLE)?;
+            *state = Some(ListenerState {
+                listener,
+                accept_available: false,
+            });
+        }
 
         Ok(EndlesshServer {
-            listener,
-            listener_token,
-            listener_accept_available: false,
+            listeners: listener_states,
+            first_listener_token,
             line_buffer,
             connections,
             stats: EndlesshStats::default(),
@@ -236,8 +257,9 @@ impl<Listener: MioListener> EndlesshServer<Listener> {
     pub fn try_handle_event(&mut self, event: &event::Event, now: &Instant) -> bool {
         assert!(*now >= self.stats.last_known_time, "time went backwards!");
         self.stats.last_known_time = *now;
-        if self.listener_token == event.token() {
-            self.listener_accept_available = true;
+        let index = event.token().0.checked_sub(self.first_listener_token.0);
+        if let Some(state) = index.and_then(|i| self.listeners.get_mut(i)?.as_mut()) {
+            state.accept_available = true;
             self.accept_new_connections(now);
             true
         } else {
@@ -304,46 +326,48 @@ impl<Listener: MioListener> EndlesshServer<Listener> {
     }
 
     fn accept_new_connections(&mut self, now: &Instant) {
-        while self.listener_accept_available && self.connections.len() < self.options.max_clients {
-            match self.listener.accept_stream() {
-                Ok(stream) => {
-                    stream.shrink_receive_buffer();
-                    if self.verbosity >= Verbosity::Info {
-                        println!(
-                            "{} ACCEPT host={}{}{} n={}/{}",
-                            log_timestamp(),
-                            stream.host_description(),
-                            stream
-                                .port()
-                                .map(|port| format!(" port={port}"))
-                                .unwrap_or_default(),
-                            stream
-                                .raw_fd()
-                                .map(|fd| format!(" fd={fd}"))
-                                .unwrap_or_default(),
-                            self.connections.len() + 1,
-                            self.options.max_clients
-                        );
+        for state in self.listeners.iter_mut().flatten() {
+            while state.accept_available && self.connections.len() < self.options.max_clients {
+                match state.listener.accept_stream() {
+                    Ok(stream) => {
+                        stream.shrink_receive_buffer();
+                        if self.verbosity >= Verbosity::Info {
+                            println!(
+                                "{} ACCEPT host={}{}{} n={}/{}",
+                                log_timestamp(),
+                                stream.host_description(),
+                                stream
+                                    .port()
+                                    .map(|port| format!(" port={port}"))
+                                    .unwrap_or_default(),
+                                stream
+                                    .raw_fd()
+                                    .map(|fd| format!(" fd={fd}"))
+                                    .unwrap_or_default(),
+                                self.connections.len() + 1,
+                                self.options.max_clients
+                            );
+                        }
+                        // push to the front so this connection is visited next, not stuck
+                        // behind already-queued connections that aren't due for a while
+                        self.connections.push_front(EndlesshConnection {
+                            stream,
+                            connected_time: *now,
+                            last_send_time: None,
+                            bytes_sent: 0,
+                        });
+                        self.stats.connections_opened += 1;
                     }
-                    // push to the front so this connection is visited next, not stuck
-                    // behind already-queued connections that aren't due for a while
-                    self.connections.push_front(EndlesshConnection {
-                        stream,
-                        connected_time: *now,
-                        last_send_time: None,
-                        bytes_sent: 0,
-                    });
-                    self.stats.connections_opened += 1;
-                }
-                Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                    self.listener_accept_available = false;
-                }
-                Err(e) if is_retryable_accept_error(&e) => {}
-                Err(e) => {
-                    eprintln!("failed to accept ssh connection: {}", e);
-                    break;
-                }
-            };
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        state.accept_available = false;
+                    }
+                    Err(e) if is_retryable_accept_error(&e) => {}
+                    Err(e) => {
+                        eprintln!("failed to accept ssh connection: {}", e);
+                        break;
+                    }
+                };
+            }
         }
     }
 
@@ -494,7 +518,7 @@ mod tests {
                 message_delay,
                 ..Default::default()
             },
-            NoAcceptListener,
+            [NoAcceptListener],
             Token(0),
             &poll,
             Verbosity::Quiet,
@@ -596,13 +620,13 @@ mod tests {
                 max_clients,
                 ..Default::default()
             },
-            InfiniteAcceptListener,
+            [InfiniteAcceptListener],
             Token(0),
             &poll,
             Verbosity::Quiet,
         )
         .unwrap();
-        server.listener_accept_available = true;
+        server.listeners[0].as_mut().unwrap().accept_available = true;
 
         let now = Instant::now();
         for _ in 0..5 {
@@ -722,13 +746,13 @@ mod tests {
                 message_delay,
                 ..Default::default()
             },
-            listener,
+            [listener],
             Token(0),
             &poll,
             Verbosity::Quiet,
         )
         .unwrap();
-        server.listener_accept_available = true;
+        server.listeners[0].as_mut().unwrap().accept_available = true;
 
         let now = Instant::now();
         server.connections.push_back(EndlesshConnection {
@@ -769,15 +793,63 @@ mod tests {
             };
             let mut server = EndlesshServer::new(
                 EndlesshOptions::default(),
-                listener,
+                [listener],
                 Token(0),
                 &poll,
                 Verbosity::Quiet,
             )
             .unwrap();
-            server.listener_accept_available = true;
+            server.listeners[0].as_mut().unwrap().accept_available = true;
             server.accept_new_connections(&Instant::now());
             assert_eq!(server.stats.connections_opened, 1, "after {error:?}");
+        }
+    }
+
+    #[test]
+    fn waiting_clients_of_any_listener_get_freed_slots() {
+        let poll = Poll::new().unwrap();
+        let listeners = [(); 2].map(|_| OneShotListener {
+            stream: Some(TestStream::Blocked).into(),
+            ..Default::default()
+        });
+        let mut server = EndlesshServer::new(
+            EndlesshOptions {
+                max_clients: 1,
+                ..Default::default()
+            },
+            listeners,
+            Token(0),
+            &poll,
+            Verbosity::Quiet,
+        )
+        .unwrap();
+        for state in server.listeners.iter_mut().flatten() {
+            state.accept_available = true;
+        }
+
+        // the limit is shared, so the second listener's client has to wait
+        let now = Instant::now();
+        server.accept_new_connections(&now);
+        assert_eq!(server.stats.connections_opened, 1);
+
+        server.connections[0].stream = TestStream::Closed;
+        server.handle_wakeup(&now);
+        assert_eq!(server.stats.connections_closed, 1);
+        assert_eq!(server.stats.connections_opened, 2);
+    }
+
+    #[test]
+    fn too_many_listeners_are_rejected() {
+        let poll = Poll::new().unwrap();
+        for (count, accepted) in [(MAX_SSH_LISTENERS, true), (MAX_SSH_LISTENERS + 1, false)] {
+            let server = EndlesshServer::new(
+                EndlesshOptions::default(),
+                (0..count).map(|_| OneShotListener::default()),
+                Token(0),
+                &poll,
+                Verbosity::Quiet,
+            );
+            assert_eq!(server.is_ok(), accepted, "{count} listeners");
         }
     }
 
@@ -790,7 +862,7 @@ mod tests {
         };
         let mut server = EndlesshServer::new(
             EndlesshOptions::default(),
-            listener,
+            [listener],
             Token(0),
             &poll,
             Verbosity::Quiet,
