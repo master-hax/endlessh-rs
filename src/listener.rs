@@ -63,6 +63,8 @@ pub(crate) struct ListenerState<Listener: MioListener> {
 
 pub(crate) struct Listeners<Listener: MioListener> {
     states: [Option<ListenerState<Listener>>; MAX_LISTENERS],
+    len: usize,
+    next_to_accept: usize,
     first_token: Token,
 }
 
@@ -74,6 +76,7 @@ impl<Listener: MioListener> Listeners<Listener> {
         poll: &Poll,
     ) -> std::result::Result<Self, EndlesshFatalError> {
         let mut states = [const { None }; MAX_LISTENERS];
+        let mut len = 0;
         for (i, mut listener) in listeners.into_iter().enumerate() {
             let Some(state) = states.get_mut(i) else {
                 return Err(EndlesshFatalError::InvalidOptions(Cow::Borrowed(
@@ -87,9 +90,12 @@ impl<Listener: MioListener> Listeners<Listener> {
                 listener,
                 accept_available: false,
             });
+            len += 1;
         }
         Ok(Listeners {
             states,
+            len,
+            next_to_accept: 0,
             first_token,
         })
     }
@@ -99,6 +105,23 @@ impl<Listener: MioListener> Listeners<Listener> {
         self.states.get_mut(index)?.as_mut()
     }
 
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Requires at least one listener.
+    pub(crate) fn next_to_accept_mut(&mut self) -> &mut ListenerState<Listener> {
+        self.states[self.next_to_accept]
+            .as_mut()
+            .expect("no listeners registered")
+    }
+
+    /// Requires at least one listener.
+    pub(crate) fn advance(&mut self) {
+        self.next_to_accept = (self.next_to_accept + 1) % self.len;
+    }
+
+    #[cfg(test)]
     pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = &mut ListenerState<Listener>> {
         self.states.iter_mut().flatten()
     }

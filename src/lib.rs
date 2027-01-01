@@ -327,8 +327,13 @@ impl<Listener: MioListener> EndlesshServer<Listener> {
     }
 
     fn accept_new_connections(&mut self, now: &Instant) {
-        for state in self.listeners.iter_mut() {
-            while state.accept_available && self.connections.len() < self.options.max_clients {
+        // round robin so a busy listener can't starve the others
+        let mut accept_misses = 0;
+        while accept_misses < self.listeners.len()
+            && self.connections.len() < self.options.max_clients
+        {
+            let state = self.listeners.next_to_accept_mut();
+            if state.accept_available {
                 match state.listener.accept_stream() {
                     Ok(stream) => {
                         stream.shrink_receive_buffer();
@@ -358,17 +363,21 @@ impl<Listener: MioListener> EndlesshServer<Listener> {
                             bytes_sent: 0,
                         });
                         self.stats.connections_opened += 1;
+                        accept_misses = 0;
+                        self.listeners.advance();
+                        continue;
                     }
                     Err(e) if e.kind() == ErrorKind::WouldBlock => {
                         state.accept_available = false;
                     }
-                    Err(e) if is_retryable_accept_error(&e) => {}
+                    Err(e) if is_retryable_accept_error(&e) => continue,
                     Err(e) => {
                         log_stderr!("failed to accept ssh connection: {}", e);
-                        break;
                     }
                 };
             }
+            accept_misses += 1;
+            self.listeners.advance();
         }
     }
 
@@ -552,7 +561,7 @@ mod tests {
         assert_eq!(write_attempts.get(), 10);
     }
 
-    struct HardErrorStream;
+    pub(crate) struct HardErrorStream;
 
     impl std::io::Read for HardErrorStream {
         fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
@@ -589,7 +598,10 @@ mod tests {
 
     // a listener with an endless accept backlog, so a dropped connection is always
     // immediately replaced with a fresh, ready-to-send one
-    struct InfiniteAcceptListener;
+    #[derive(Default)]
+    pub(crate) struct InfiniteAcceptListener {
+        pub(crate) accepted: std::cell::Cell<usize>,
+    }
 
     impl event::Source for InfiniteAcceptListener {
         fn register(&mut self, _r: &Registry, _t: Token, _i: Interest) -> std::io::Result<()> {
@@ -606,6 +618,7 @@ mod tests {
     impl MioListener for InfiniteAcceptListener {
         type Stream = HardErrorStream;
         fn accept_stream(&self) -> std::io::Result<HardErrorStream> {
+            self.accepted.set(self.accepted.get() + 1);
             Ok(HardErrorStream)
         }
     }
@@ -621,7 +634,7 @@ mod tests {
                 max_clients,
                 ..Default::default()
             },
-            [InfiniteAcceptListener],
+            [InfiniteAcceptListener::default()],
             Token(0),
             &poll,
             Verbosity::Quiet,
@@ -957,6 +970,61 @@ mod tests {
         server.handle_wakeup(&now);
         assert_eq!(server.stats.connections_closed, 1);
         assert_eq!(server.stats.connections_opened, 2);
+    }
+
+    // two busy listeners and an idle one
+    fn server_with_busy_listeners(
+        max_clients: usize,
+        poll: &Poll,
+    ) -> EndlesshServer<InfiniteAcceptListener> {
+        let mut server = EndlesshServer::new(
+            EndlesshOptions {
+                max_clients,
+                ..Default::default()
+            },
+            [(); 3].map(|_| InfiniteAcceptListener::default()),
+            Token(0),
+            poll,
+            Verbosity::Quiet,
+        )
+        .unwrap();
+        for state in server.listeners.iter_mut().take(2) {
+            state.accept_available = true;
+        }
+        server
+    }
+
+    fn accepted_per_listener(server: &mut EndlesshServer<InfiniteAcceptListener>) -> Vec<usize> {
+        server
+            .listeners
+            .iter_mut()
+            .map(|state| state.listener.accepted.get())
+            .collect()
+    }
+
+    #[test]
+    fn busy_listeners_take_turns_filling_freed_slots() {
+        let poll = Poll::new().unwrap();
+        let mut server = server_with_busy_listeners(1, &poll);
+
+        let now = Instant::now();
+        server.accept_new_connections(&now);
+        for _ in 0..5 {
+            // must not use up a turn when full
+            server.accept_new_connections(&now);
+            // replaces the only client
+            server.handle_wakeup(&now);
+        }
+        assert_eq!(accepted_per_listener(&mut server), [3, 3, 0]);
+    }
+
+    #[test]
+    fn busy_listeners_share_many_free_slots() {
+        let poll = Poll::new().unwrap();
+        let mut server = server_with_busy_listeners(6, &poll);
+
+        server.accept_new_connections(&Instant::now());
+        assert_eq!(accepted_per_listener(&mut server), [3, 3, 0]);
     }
 
     #[test]

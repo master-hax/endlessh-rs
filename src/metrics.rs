@@ -213,8 +213,11 @@ impl<Listener: MioListener> MetricServer<Listener> {
     }
 
     fn try_accept_new_connections(&mut self, poll: &mut Poll, now: &Instant) {
-        for state in self.listeners.iter_mut() {
-            while state.accept_available && !self.available_connections.is_empty() {
+        // round robin so a busy listener can't starve the others
+        let mut accept_misses = 0;
+        while accept_misses < self.listeners.len() && !self.available_connections.is_empty() {
+            let state = self.listeners.next_to_accept_mut();
+            if state.accept_available {
                 // due to https://github.com/rust-lang/rust/issues/53667
 
                 match state.listener.accept_stream() {
@@ -240,19 +243,23 @@ impl<Listener: MioListener> MetricServer<Listener> {
 
                         self.current_connections.insert(token, new_client);
                         self.stats.connections_opened += 1;
+                        accept_misses = 0;
+                        self.listeners.advance();
+                        continue;
                     }
                     Err(e) if e.kind() == ErrorKind::WouldBlock => {
                         state.accept_available = false;
                     }
-                    Err(e) if is_retryable_accept_error(&e) => {}
+                    Err(e) if is_retryable_accept_error(&e) => continue,
                     Err(e) => {
-                        // don't crash on a transient accept() failure - break instead of
+                        // don't crash on a transient accept() failure - move on without
                         // clearing accept_available in case readiness is edge-triggered
                         log_stderr!("failed to accept metrics connection: {}", e);
-                        break;
                     }
                 }
             }
+            accept_misses += 1;
+            self.listeners.advance();
         }
     }
 
@@ -360,7 +367,7 @@ impl<Listener: MioListener> MetricServer<Listener> {
 mod tests {
     use super::*;
     use crate::listener::HostDescription;
-    use crate::tests::{OneShotListener, TestStream};
+    use crate::tests::{InfiniteAcceptListener, OneShotListener, TestStream};
     use mio::Registry;
     use openmetrics_parser::openmetrics::parse_openmetrics;
     use openmetrics_parser::OpenMetricsValue;
@@ -562,6 +569,31 @@ mod tests {
         server.handle_wakeup(&mut poll, &(start + METRIC_CLIENT_TIMEOUT));
         assert_eq!(server.stats.connections_closed, 1);
         assert_eq!(server.stats.connections_opened, 2);
+    }
+
+    #[test]
+    fn busy_listeners_take_turns_filling_freed_slots() {
+        let mut poll = Poll::new().unwrap();
+        let listeners = [(); 3].map(|_| InfiniteAcceptListener::default());
+        let mut server = MetricServer::new(&poll, listeners, Token(0), 3..4).unwrap();
+        // leave the last one idle
+        for state in server.listeners.iter_mut().take(2) {
+            state.accept_available = true;
+        }
+
+        let mut now = Instant::now();
+        server.try_accept_new_connections(&mut poll, &now);
+        for _ in 0..5 {
+            // replaces the only client
+            now += METRIC_CLIENT_TIMEOUT;
+            server.handle_wakeup(&mut poll, &now);
+        }
+        let accepted: Vec<_> = server
+            .listeners
+            .iter_mut()
+            .map(|state| state.listener.accepted.get())
+            .collect();
+        assert_eq!(accepted, [3, 3, 0]);
     }
 
     #[test]
