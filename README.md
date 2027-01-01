@@ -67,6 +67,7 @@ When listening on all addresses (`0.0.0.0` or `[::]`), `ip:` accepts both IPv4 a
 | I/O event notification | 🟢 `epoll`/`kqueue`/IOCP | 🟡 `poll()` | 🟢 `epoll`/`kqueue`/IOCP |
 | Polls ssh clients | 🟢 no | 🟢 no | 🔴 yes |
 | Memory usage | 🟢 minimal | 🟢 minimal | 🔴 unbounded |
+| Shrinks receive buffers | 🟢 yes | 🟢 yes | 🔴 no |
 | Raises soft FD limit | 🟢 yes | 🔴 no | 🟢 yes |
 | Tolerates FD exhaustion | 🟢 yes | 🟡 lowers max clients | 🔴 no |
 | `SIGUSR1` stats dump | 🟢 yes | 🟢 yes | 🔴 no |
