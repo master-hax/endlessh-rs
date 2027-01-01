@@ -328,15 +328,17 @@ impl<Listener: MioListener> MetricServer<Listener> {
                             Ok(Status::Partial) => continue,
                             Err(_e) => return Self::close(poll, client),
                             // http request has completed
-                            Ok(Status::Complete(_)) => match request_parser.path {
-                                Some("/metrics") => match request_parser.method {
-                                    Some("GET") => Cow::Owned(
-                                        generate_http_response(http_response_body).into_bytes(),
-                                    ),
-                                    _ => Cow::Borrowed(HTTP_405_RESPONSE.as_bytes()),
-                                },
-                                _ => Cow::Borrowed(HTTP_404_RESPONSE.as_bytes()),
-                            },
+                            Ok(Status::Complete(_)) => {
+                                match request_parser.path.and_then(|p| p.split('?').next()) {
+                                    Some("/metrics") => match request_parser.method {
+                                        Some("GET") => Cow::Owned(
+                                            generate_http_response(http_response_body).into_bytes(),
+                                        ),
+                                        _ => Cow::Borrowed(HTTP_405_RESPONSE.as_bytes()),
+                                    },
+                                    _ => Cow::Borrowed(HTTP_404_RESPONSE.as_bytes()),
+                                }
+                            }
                         };
                     self.stats.requests_served += 1;
                     return Self::respond(poll, token, client, response);
@@ -506,6 +508,33 @@ mod tests {
         // the data and the disconnect arrive as a single event, so there won't be another one
         let client = server.handle_client(&mut poll, &Token(1), client, &"unused");
         assert!(client.is_none());
+    }
+
+    #[test]
+    fn query_string_is_ignored() {
+        let mut poll = Poll::new().unwrap();
+        let mut server =
+            MetricServer::new(&poll, [OneShotListener::default()], Token(0), 1..2).unwrap();
+        for (request, status) in [
+            (&b"GET /metrics HTTP/1.1\r\n\r\n"[..], "200"),
+            (b"GET /metrics?x=1 HTTP/1.1\r\n\r\n", "200"),
+            (b"GET /metricsfoo HTTP/1.1\r\n\r\n", "404"),
+        ] {
+            let client = HttpClient {
+                stream: TestStream::SentThenClosed(request),
+                connected_time: Instant::now(),
+                connection_status: MetricRequestStatus::ReadingRequest(0),
+            };
+            let client = server
+                .handle_client(&mut poll, &Token(1), client, &"unused")
+                .unwrap();
+            let MetricRequestStatus::WritingResponse(response, _) = client.connection_status else {
+                panic!("no response");
+            };
+            let response = String::from_utf8_lossy(&response);
+            let request = String::from_utf8_lossy(request);
+            assert_eq!(response.split(' ').nth(1), Some(status), "{request}");
+        }
     }
 
     #[test]
